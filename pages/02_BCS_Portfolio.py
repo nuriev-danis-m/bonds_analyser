@@ -15,7 +15,6 @@ from bond_analyzer.bcs_client import BcsApiError, BcsTradeApiClient
 from bond_analyzer.codex_cli import (
     CodexCliError,
     get_codex_cli_status,
-    login_codex_with_api_key,
     run_codex_financial_analysis,
 )
 from bond_analyzer.dcf import DCF_DEFAULT_GAP_THRESHOLD_PCT, run_dcf_valuation
@@ -608,21 +607,17 @@ def main() -> None:
 
         if not codex_status.get("authenticated") or auth_required:
             with st.expander("Авторизация Codex CLI", expanded=True):
-                st.caption("Codex CLI использует ChatGPT login или OpenAI API key. Логин/пароль не поддерживаются.")
+                st.caption("Официальный сценарий: `codex login --device-auth` в терминале.")
                 if auth_required:
                     st.warning("Перед отправкой CSV нужна авторизация Codex CLI.")
-                api_key = st.text_input("OpenAI API key", type="password", key="codex_cli_api_key")
-                auth_col1, auth_col2 = st.columns([1, 2])
-                if auth_col1.button("Сохранить API key в Codex CLI"):
-                    try:
-                        login_codex_with_api_key(api_key)
-                    except CodexCliError as err:
-                        st.error(str(err))
-                    else:
-                        st.session_state["portfolio_codex_auth_required"] = False
-                        load_codex_cli_status_cached.clear()
-                        st.rerun()
-                auth_col2.code("codex login --device-auth", language="bash")
+                st.code("codex login --device-auth", language="bash")
+                st.caption("Для non-interactive `codex exec` можно передать `CODEX_API_KEY` только на текущий запуск.")
+
+        run_api_key = st.text_input(
+            "CODEX_API_KEY (опционально, только для текущего анализа)",
+            type="password",
+            key="portfolio_codex_run_api_key",
+        )
 
         extra_prompt = st.text_area(
             "Дополнительные инструкции для Codex CLI",
@@ -640,13 +635,14 @@ def main() -> None:
             try:
                 live_status = get_codex_cli_status()
                 load_codex_cli_status_cached.clear()
+                has_run_api_key = bool(str(run_api_key or "").strip())
                 if not live_status.available:
                     st.session_state["portfolio_codex_auth_required"] = False
                     st.warning(live_status.status_text or "Codex CLI не найден.")
                     st.rerun()
-                if not live_status.authenticated:
+                if not live_status.authenticated and not has_run_api_key:
                     st.session_state["portfolio_codex_auth_required"] = True
-                    st.warning("Codex CLI не авторизован. Откройте блок авторизации.")
+                    st.warning("Codex CLI не авторизован. Выполните `codex login --device-auth` или укажите CODEX_API_KEY.")
                     st.rerun()
                 st.session_state["portfolio_codex_auth_required"] = False
                 with st.spinner("Codex CLI анализирует CSV-отчет портфеля..."):
@@ -656,6 +652,7 @@ def main() -> None:
                         account_ref=account_label,
                         extra_instructions=extra_prompt,
                         model=model_name or None,
+                        api_key=run_api_key or None,
                         timeout_sec=300,
                     )
             except CodexCliError as err:

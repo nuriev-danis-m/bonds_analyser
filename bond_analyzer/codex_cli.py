@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -95,13 +96,19 @@ def run_codex_financial_analysis(
     account_ref: str,
     extra_instructions: str | None = None,
     model: str | None = None,
+    api_key: str | None = None,
     timeout_sec: int = 300,
 ) -> CodexAnalysisResult:
     status = get_codex_cli_status(timeout_sec=20)
     if not status.available:
         raise CodexCliError(status.status_text)
-    if not status.authenticated:
-        raise CodexCliError("Codex CLI не авторизован. Выполните вход через ChatGPT или API key.")
+
+    run_api_key = str(api_key or "").strip()
+    if not status.authenticated and not run_api_key:
+        raise CodexCliError(
+            "Codex CLI не авторизован. Выполните `codex login --device-auth` "
+            "или передайте API key для текущего запуска."
+        )
 
     root = Path(workdir).resolve()
     run_dir = root / RUNS_DIRNAME / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -132,8 +139,14 @@ def run_codex_financial_analysis(
     if model and str(model).strip():
         command[2:2] = ["--model", str(model).strip()]
 
+    exec_env = None
+    if run_api_key:
+        # Per official docs: non-interactive runs can use CODEX_API_KEY.
+        exec_env = dict(os.environ)
+        exec_env["CODEX_API_KEY"] = run_api_key
+
     started = time.monotonic()
-    result = _run(command, timeout_sec=timeout_sec, check=False)
+    result = _run(command, timeout_sec=timeout_sec, check=False, env=exec_env)
     duration_sec = time.monotonic() - started
 
     if result.returncode != 0:
@@ -199,6 +212,7 @@ def _run(
     input_text: str | None = None,
     timeout_sec: int,
     check: bool,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
@@ -208,9 +222,9 @@ def _run(
             text=True,
             timeout=timeout_sec,
             check=check,
+            env=env,
         )
     except FileNotFoundError as exc:
         raise CodexCliError(f"Команда не найдена: {command[0]}") from exc
     except subprocess.TimeoutExpired as exc:
         raise CodexCliError(f"Codex CLI превысил таймаут {timeout_sec} сек.") from exc
-
