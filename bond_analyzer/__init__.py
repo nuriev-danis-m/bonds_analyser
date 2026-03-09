@@ -1,0 +1,2 @@
+"""MOEX bond analyzer package."""
+
