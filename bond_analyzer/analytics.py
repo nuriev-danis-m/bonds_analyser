@@ -80,7 +80,7 @@ def enrich_bonds_dataframe(df: pd.DataFrame, ratings_df: pd.DataFrame | None = N
     ]
     _to_datetime(data, date_columns)
 
-    data["ytm_pct"] = _first_not_null(
+    data["ytm_pct"] = _first_non_zero_numeric(
         data,
         ["YIELDATWAPRICE", "YIELD", "YIELDATPREVWAPRICE", "CLOSEYIELD"],
     )
@@ -345,6 +345,15 @@ def _first_not_null(df: pd.DataFrame, columns: list[str]) -> pd.Series:
     if not existing:
         return pd.Series([pd.NA] * len(df), index=df.index)
     return df[existing].bfill(axis=1).iloc[:, 0]
+
+
+def _first_non_zero_numeric(df: pd.DataFrame, columns: list[str]) -> pd.Series:
+    existing = [col for col in columns if col in df.columns]
+    if not existing:
+        return pd.Series([pd.NA] * len(df), index=df.index)
+
+    numeric = df[existing].apply(pd.to_numeric, errors="coerce")
+    return numeric.where(numeric.ne(0)).bfill(axis=1).iloc[:, 0]
 
 
 def _to_numeric(df: pd.DataFrame, columns: list[str]) -> None:

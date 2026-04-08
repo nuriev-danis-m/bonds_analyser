@@ -18,6 +18,50 @@ SMARTLAB_RATING_URLS = [
     "https://smart-lab.ru/q/other_bonds/",
 ]
 SMARTLAB_TREASURY_SECTIONS = {"ofz", "subfed"}
+SMARTLAB_BOND_DETAIL_URL = "https://smart-lab.ru/q/bonds/{secid}/"
+SMARTLAB_DETAIL_FIELD_MAP = {
+    "Кредитный рейтинг": "SMARTLAB_RATING",
+    "Рейтинг": "SMARTLAB_RATING",
+    "Котировка облигации, %": "SMARTLAB_PRICE_PCT",
+    "Доходность*": "SMARTLAB_YTM_PCT",
+    "Изм за день, %": "SMARTLAB_DAY_CHANGE_PCT",
+    "Объем день, млн. руб": "SMARTLAB_TURNOVER_MN_RUB",
+    "Объем день, штук": "SMARTLAB_TURNOVER_UNITS",
+    "Лет до погашения": "SMARTLAB_YEARS_TO_MATURITY",
+    "Дата размещения": "SMARTLAB_ISSUE_DATE",
+    "Дата погашения": "SMARTLAB_MATURITY_DATE",
+    "Дата оферты (?)": "SMARTLAB_OFFER_DATE",
+    "Дюрация, дней": "SMARTLAB_DURATION_DAYS",
+    "Номинал": "SMARTLAB_NOMINAL",
+    "Валюта": "SMARTLAB_CURRENCY",
+    "Текущ. дох. купона": "SMARTLAB_CURRENT_COUPON_YIELD_PCT",
+    "Купон, руб (?)": "SMARTLAB_COUPON_RUB",
+    "Годовой купон, руб": "SMARTLAB_ANNUAL_COUPON_RUB",
+    "Частота купона, раз в год": "SMARTLAB_COUPON_FREQUENCY",
+    "Только для квалов?": "SMARTLAB_QUAL_ONLY",
+    "Дата след. выплаты": "SMARTLAB_NEXT_COUPON_DATE",
+    "НКД (?)": "SMARTLAB_ACCRUED_INTEREST",
+    "Длительность купона, дней": "SMARTLAB_COUPON_PERIOD_DAYS",
+    "Ставка купона": "SMARTLAB_COUPON_RATE_PCT",
+    "Размер выпуска, шт": "SMARTLAB_ISSUE_SIZE_UNITS",
+    "В обращении, шт": "SMARTLAB_OUTSTANDING_UNITS",
+    "Объем выпуска, млн руб": "SMARTLAB_ISSUE_SIZE_MN_RUB",
+    "Объем в обращении, млн руб": "SMARTLAB_OUTSTANDING_MN_RUB",
+    "Где торгуется?": "SMARTLAB_BOARD_DESCRIPTION",
+    "Статус": "SMARTLAB_STATUS",
+    "Уровень листинга": "SMARTLAB_LISTLEVEL",
+    "Размер лота": "SMARTLAB_LOTSIZE",
+    "Шаг цены": "SMARTLAB_MIN_PRICE_STEP",
+    "Название": "SMARTLAB_SHORTNAME",
+    "Имя облигации": "SMARTLAB_NAME",
+    "Назв, англ": "SMARTLAB_LATNAME",
+    "ISIN": "SMARTLAB_ISIN",
+    "Рег. номер": "SMARTLAB_REG_NUMBER",
+    "Код бумаги": "SMARTLAB_SECID",
+    "Режим торгов": "SMARTLAB_BOARDID",
+    "Группа инструментов": "SMARTLAB_GROUP",
+    "Сектор": "SMARTLAB_SECTOR",
+}
 
 
 class SmartlabFetchError(RuntimeError):
@@ -77,6 +121,11 @@ class SmartlabRatingsClient:
         frame["RATING_SOURCE"] = "SMARTLAB_SCRAPE"
         frame["SMARTLAB_FETCHED_AT_UTC"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         return frame[["SECID", "RATING", "RATING_SOURCE", "SMARTLAB_SECTION", "SMARTLAB_URL", "SMARTLAB_FETCHED_AT_UTC"]]
+
+    def fetch_bond_details(self, secid_or_url: str) -> dict[str, Any]:
+        url = _smartlab_detail_url(secid_or_url)
+        page_html = self._download(url)
+        return self._parse_bond_details(page_html, url)
 
     def _download(self, url: str) -> str:
         try:
@@ -151,6 +200,41 @@ class SmartlabRatingsClient:
 
         return ParsedTable(url=page_url, section=section, rows=rows)
 
+    def _parse_bond_details(self, html_text: str, page_url: str) -> dict[str, Any]:
+        title_match = re.search(r'<h1[^>]*class="[^"]*qn-menu__title[^"]*"[^>]*>(.*?)</h1>', html_text, flags=re.S | re.I)
+        summary_match = re.search(r'<div class="quotes-body__info custom-card">(.*?)</div>', html_text, flags=re.S | re.I)
+        row_pattern = re.compile(
+            r'<div class="quotes-simple-table__row"[^>]*>\s*'
+            r'<div class="quotes-simple-table__item[^"]*"[^>]*>(.*?)</div>\s*'
+            r'<div class="quotes-simple-table__item[^"]*"[^>]*>(.*?)</div>\s*'
+            r"</div>",
+            flags=re.S | re.I,
+        )
+
+        details: dict[str, Any] = {
+            "SMARTLAB_DETAIL_URL": page_url,
+            "SMARTLAB_TITLE": _clean_cell_text(title_match.group(1)) if title_match else "",
+            "SMARTLAB_SUMMARY": _clean_cell_text(summary_match.group(1)) if summary_match else "",
+            "SMARTLAB_SECTION": _detail_section_from_html(html_text),
+        }
+
+        for raw_label, raw_value in row_pattern.findall(html_text):
+            label = _normalize_detail_label(raw_label)
+            value = _normalize_detail_value(raw_value)
+            if not label or not value:
+                continue
+            key = SMARTLAB_DETAIL_FIELD_MAP.get(label)
+            if key and key not in details:
+                details[key] = value
+
+        if not details.get("SMARTLAB_SECID"):
+            details["SMARTLAB_SECID"] = _secid_from_smartlab_url(page_url)
+        if not details.get("SMARTLAB_NAME"):
+            details["SMARTLAB_NAME"] = details.get("SMARTLAB_TITLE", "")
+
+        details["SMARTLAB_FETCHED_AT_UTC"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        return details
+
 
 def _clean_cell_text(value: str) -> str:
     text = re.sub(r"<br\s*/?>", " ", value, flags=re.I)
@@ -173,3 +257,49 @@ def _to_absolute_url(base_url: str, maybe_relative: str) -> str:
     if maybe_relative.startswith("/"):
         return f"https://smart-lab.ru{maybe_relative}"
     return base_url.rstrip("/") + "/" + maybe_relative.lstrip("/")
+
+
+def _smartlab_detail_url(secid_or_url: str) -> str:
+    value = str(secid_or_url or "").strip()
+    if not value:
+        raise SmartlabFetchError("Не указан SECID или URL Smart-Lab.")
+    if value.startswith("http://") or value.startswith("https://"):
+        return value
+    return SMARTLAB_BOND_DETAIL_URL.format(secid=value)
+
+
+def _secid_from_smartlab_url(url: str) -> str:
+    match = re.search(r"/q/bonds/([^/?#]+)/?", url)
+    return match.group(1).strip() if match else ""
+
+
+def _normalize_detail_label(value: str) -> str:
+    text = _clean_cell_text(value)
+    return text.replace(" ", " ").strip()
+
+
+def _normalize_detail_value(value: str) -> str:
+    text = _clean_cell_text(value)
+    if text in {"", "-", "—", "n/a", "N/A"}:
+        return ""
+    return text
+
+
+def _detail_section_from_html(html_text: str) -> str:
+    active_section_match = re.search(
+        r'selector-links__item[^"]*_active[^"]*"[^>]*>\s*<a[^>]+href="(?P<href>/q/[^"]+/)"',
+        html_text,
+        flags=re.S | re.I,
+    )
+    if active_section_match:
+        return _section_from_url(active_section_match.group("href"))
+
+    breadcrumb_match = re.search(
+        r'navbar__link" href="(?P<href>/q/(?:bonds|ofz|cur_bonds|subfed|other_bonds)/)"[^>]*>[^<]+</a>',
+        html_text,
+        flags=re.S | re.I,
+    )
+    if breadcrumb_match:
+        return _section_from_url(breadcrumb_match.group("href"))
+
+    return ""

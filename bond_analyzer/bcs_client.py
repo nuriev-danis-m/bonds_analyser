@@ -8,9 +8,10 @@ import requests
 
 from bond_analyzer.analytics import normalize_rating
 from bond_analyzer.secure_store import (
+    BcsCredentialProfile,
     BcsCredentials,
     CredentialStoreError,
-    load_bcs_credentials,
+    load_bcs_credential_profile,
     save_bcs_credentials,
 )
 
@@ -50,10 +51,17 @@ class BcsTradeApiClient:
     def __init__(
         self,
         credentials: BcsCredentials,
+        *,
+        profile_id: str | None = None,
+        profile_name: str | None = None,
+        credential_source: str = "keyring",
         base_url: str = "https://be.broker.ru",
         timeout: int = 30,
     ) -> None:
         self.credentials = credentials
+        self.profile_id = str(profile_id or "").strip() or None
+        self.profile_name = str(profile_name or "").strip() or None
+        self.credential_source = str(credential_source or "keyring")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
@@ -61,16 +69,49 @@ class BcsTradeApiClient:
         self._cached_access_token: str | None = None
 
     @classmethod
-    def from_secure_store(cls) -> "BcsTradeApiClient":
-        credentials = load_bcs_credentials()
-        if credentials is None:
+    def from_secure_store(cls, profile_id: str | None = None) -> "BcsTradeApiClient":
+        profile = load_bcs_credential_profile(profile_id=profile_id)
+        if profile is None:
             raise BcsApiError(
                 "BCS token не найден в secure storage. Сохраните токен через scripts/bcs_credentials.py "
                 "или задайте переменную BCS_API_ACCESS_TOKEN/BCS_API_REFRESH_TOKEN."
             )
-        return cls(credentials=credentials)
+        return cls.from_profile(profile)
+
+    @classmethod
+    def from_profile(cls, profile: BcsCredentialProfile) -> "BcsTradeApiClient":
+        return cls(
+            credentials=profile.credentials,
+            profile_id=profile.profile_id,
+            profile_name=profile.name,
+            credential_source=profile.source,
+        )
 
     def fetch_ratings_by_tickers(self, tickers: list[str], batch_size: int = 30) -> pd.DataFrame:
+        frame = self.fetch_instrument_metadata_by_tickers(tickers, batch_size=batch_size)
+        if frame.empty:
+            return pd.DataFrame()
+
+        keep_cols = [
+            "SECID",
+            "ISIN",
+            "RATING",
+            "RATING_SOURCE",
+            "BCS_CREDIT_RATING",
+            "BCS_LIQUIDITY_RATING",
+            "BCS_CREDIT_RATING_LABEL",
+            "BCS_LIQUIDITY_RATING_LABEL",
+            "BCS_SCORE",
+            "BCS_SCORE_COLOR",
+            "BCS_CREDIT_RATING_RAW",
+            "BCS_LIQUIDITY_RATING_RAW",
+        ]
+        for column in keep_cols:
+            if column not in frame.columns:
+                frame[column] = pd.NA
+        return frame[keep_cols].drop_duplicates(subset=["SECID"], keep="first")
+
+    def fetch_instrument_metadata_by_tickers(self, tickers: list[str], batch_size: int = 30) -> pd.DataFrame:
         if not tickers:
             return pd.DataFrame()
 
@@ -90,6 +131,17 @@ class BcsTradeApiClient:
         frame["ticker"] = frame["ticker"].astype(str)
         frame["SECID"] = frame["ticker"]
         frame["ISIN"] = frame.get("isin")
+        frame["BCS_DISPLAY_NAME"] = frame.get("displayName")
+        frame["BCS_ISSUER_NAME"] = frame.get("issuerName")
+        frame["BCS_BUSINESS_SECTOR"] = frame.get("businessSector")
+        frame["BCS_BUSINESS_SECTOR_ID"] = pd.to_numeric(frame.get("businessSectorId"), errors="coerce")
+        frame["BCS_DIVIDEND_YIELD"] = pd.to_numeric(frame.get("dividendYield"), errors="coerce")
+        frame["BCS_MKTCAP"] = pd.to_numeric(frame.get("mktcap"), errors="coerce")
+        frame["BCS_TYPE"] = frame.get("type")
+        frame["BCS_INSTRUMENT_TYPE"] = frame.get("instrumentType")
+        frame["BCS_EXCHANGE"] = frame.get("exchange")
+        frame["BCS_BOARD"] = frame.get("board")
+        frame["BCS_CURRENCY"] = frame.get("currency")
         frame["BCS_CREDIT_RATING_RAW"] = frame.get("creditRating")
         frame["BCS_LIQUIDITY_RATING_RAW"] = frame.get("liquidityRating")
         frame["BCS_CREDIT_RATING"] = frame["BCS_CREDIT_RATING_RAW"].apply(normalize_bcs_risk_class)
@@ -109,12 +161,27 @@ class BcsTradeApiClient:
             axis=1,
         )
         frame["RATING_SOURCE"] = "BCS_API_HEURISTIC"
+        frame["BCS_RATING"] = frame["RATING"]
+        frame["BCS_RATING_SOURCE"] = frame["RATING_SOURCE"]
 
         keep_cols = [
             "SECID",
             "ISIN",
+            "BCS_DISPLAY_NAME",
+            "BCS_ISSUER_NAME",
+            "BCS_BUSINESS_SECTOR",
+            "BCS_BUSINESS_SECTOR_ID",
+            "BCS_DIVIDEND_YIELD",
+            "BCS_MKTCAP",
+            "BCS_TYPE",
+            "BCS_INSTRUMENT_TYPE",
+            "BCS_EXCHANGE",
+            "BCS_BOARD",
+            "BCS_CURRENCY",
             "RATING",
             "RATING_SOURCE",
+            "BCS_RATING",
+            "BCS_RATING_SOURCE",
             "BCS_CREDIT_RATING",
             "BCS_LIQUIDITY_RATING",
             "BCS_CREDIT_RATING_LABEL",
@@ -177,45 +244,33 @@ class BcsTradeApiClient:
         return self._deduplicate_portfolio_terms(frame)
 
     def fetch_stock_metadata_by_tickers(self, tickers: list[str], batch_size: int = 30) -> pd.DataFrame:
-        if not tickers:
+        frame = self.fetch_instrument_metadata_by_tickers(tickers, batch_size=batch_size)
+        if frame.empty:
             return pd.DataFrame()
-
-        instruments: list[dict[str, Any]] = []
-        uniq = [value for value in dict.fromkeys(str(ticker).strip() for ticker in tickers) if value]
-        for i in range(0, len(uniq), max(1, batch_size)):
-            batch = uniq[i : i + batch_size]
-            instruments.extend(self._fetch_instruments_by_tickers(batch))
-
-        if not instruments:
-            return pd.DataFrame()
-
-        frame = pd.DataFrame(instruments)
-        if frame.empty or "ticker" not in frame.columns:
-            return pd.DataFrame()
-
-        frame["SECID"] = frame["ticker"].astype(str)
         keep_cols = [
             "SECID",
-            "businessSector",
-            "businessSectorId",
-            "issuerName",
-            "type",
-            "instrumentType",
-            "mktcap",
-            "dividendYield",
+            "BCS_BUSINESS_SECTOR",
+            "BCS_BUSINESS_SECTOR_ID",
+            "BCS_ISSUER_NAME",
+            "BCS_TYPE",
+            "BCS_INSTRUMENT_TYPE",
+            "BCS_MKTCAP",
+            "BCS_DIVIDEND_YIELD",
         ]
         for column in keep_cols:
             if column not in frame.columns:
                 frame[column] = pd.NA
-
-        if "businessSectorId" in frame.columns:
-            frame["businessSectorId"] = pd.to_numeric(frame["businessSectorId"], errors="coerce")
-        if "mktcap" in frame.columns:
-            frame["mktcap"] = pd.to_numeric(frame["mktcap"], errors="coerce")
-        if "dividendYield" in frame.columns:
-            frame["dividendYield"] = pd.to_numeric(frame["dividendYield"], errors="coerce")
-
-        return frame[keep_cols].drop_duplicates(subset=["SECID"], keep="first")
+        return frame[keep_cols].rename(
+            columns={
+                "BCS_BUSINESS_SECTOR": "businessSector",
+                "BCS_BUSINESS_SECTOR_ID": "businessSectorId",
+                "BCS_ISSUER_NAME": "issuerName",
+                "BCS_TYPE": "type",
+                "BCS_INSTRUMENT_TYPE": "instrumentType",
+                "BCS_MKTCAP": "mktcap",
+                "BCS_DIVIDEND_YIELD": "dividendYield",
+            }
+        ).drop_duplicates(subset=["SECID"], keep="first")
 
     def _fetch_instruments_by_tickers(self, tickers: list[str]) -> list[dict[str, Any]]:
         if not tickers:
@@ -273,14 +328,21 @@ class BcsTradeApiClient:
 
         token_data = self._refresh_access_token(self.credentials)
         self._cached_access_token = token_data.token
-        if token_data.refresh_token and token_data.refresh_token != self.credentials.token:
+        if (
+            token_data.refresh_token
+            and token_data.refresh_token != self.credentials.token
+            and self.credential_source == "keyring"
+            and self.profile_id
+        ):
             try:
                 save_bcs_credentials(
                     BcsCredentials(
                         token=token_data.refresh_token,
                         kind="refresh",
                         client_id=self.credentials.client_id,
-                    )
+                    ),
+                    profile_id=self.profile_id,
+                    profile_name=self.profile_name,
                 )
             except CredentialStoreError:
                 pass

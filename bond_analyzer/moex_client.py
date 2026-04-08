@@ -95,6 +95,52 @@ class MoexIssClient:
         payload = self._get_json(f"/iss/securities/{secid}/indices.json", params={"iss.meta": "off"})
         return self._block_to_df(payload, "indices")
 
+    def fetch_security_archive_info(self, secid: str) -> dict[str, Any]:
+        identifier = str(secid or "").strip()
+        if not identifier:
+            return {
+                "LOOKUP_IDENTIFIER": pd.NA,
+                "MOEX_SECID": pd.NA,
+                "MOEX_ISIN": pd.NA,
+                "MOEX_ISSUENAME": pd.NA,
+                "MOEX_GROUP": pd.NA,
+                "MOEX_GROUPNAME": pd.NA,
+                "MOEX_MATDATE": pd.NA,
+                "MOEX_HAS_DESCRIPTION": False,
+                "MOEX_LISTING_ROWS": 0,
+                "MOEX_HAS_ACTIVE_BOARD": False,
+                "MOEX_HAS_CURRENT_LISTING": False,
+            }
+
+        description_payload = self._get_json(f"/iss/securities/{identifier}.json", params={"iss.meta": "off"})
+        listing_payload = self._get_json(f"/iss/securities/{identifier}/listing.json", params={"iss.meta": "off"})
+
+        description = self._description_to_dict(description_payload)
+        boards = self._block_to_df(listing_payload, "boards")
+        boards = boards.copy()
+        if not boards.empty:
+            boards["is_traded"] = pd.to_numeric(boards.get("is_traded"), errors="coerce").fillna(0).astype(int)
+            boards["listed_till_dt"] = pd.to_datetime(boards.get("listed_till"), errors="coerce")
+        today = pd.Timestamp.now(tz="UTC").normalize().tz_localize(None)
+        has_active_board = bool(boards.get("is_traded", pd.Series(dtype="int64")).gt(0).any()) if not boards.empty else False
+        has_current_listing = bool(
+            (boards.get("listed_till_dt", pd.Series(dtype="datetime64[ns]")).isna() | boards.get("listed_till_dt", pd.Series(dtype="datetime64[ns]")).ge(today)).any()
+        ) if not boards.empty else False
+
+        return {
+            "LOOKUP_IDENTIFIER": identifier.upper().replace(" ", ""),
+            "MOEX_SECID": description.get("SECID") or pd.NA,
+            "MOEX_ISIN": description.get("ISIN") or pd.NA,
+            "MOEX_ISSUENAME": description.get("ISSUENAME") or pd.NA,
+            "MOEX_GROUP": description.get("GROUP") or pd.NA,
+            "MOEX_GROUPNAME": description.get("GROUPNAME") or pd.NA,
+            "MOEX_MATDATE": description.get("MATDATE") or pd.NA,
+            "MOEX_HAS_DESCRIPTION": bool(description),
+            "MOEX_LISTING_ROWS": int(len(boards)),
+            "MOEX_HAS_ACTIVE_BOARD": has_active_board,
+            "MOEX_HAS_CURRENT_LISTING": has_current_listing,
+        }
+
     def _get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         try:
@@ -198,3 +244,26 @@ class MoexIssClient:
             return next_start
 
         return None
+
+    @staticmethod
+    def _description_to_dict(payload: dict[str, Any]) -> dict[str, Any]:
+        description = payload.get("description")
+        if not isinstance(description, dict):
+            return {}
+        columns = description.get("columns")
+        data = description.get("data")
+        if not isinstance(columns, list) or not isinstance(data, list):
+            return {}
+        if "name" not in columns or "value" not in columns:
+            return {}
+        name_idx = columns.index("name")
+        value_idx = columns.index("value")
+        result: dict[str, Any] = {}
+        for row in data:
+            if not isinstance(row, list) or len(row) <= max(name_idx, value_idx):
+                continue
+            key = row[name_idx]
+            if key is None:
+                continue
+            result[str(key)] = row[value_idx]
+        return result
