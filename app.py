@@ -17,11 +17,24 @@ from bond_analyzer.bcs_client import (
     normalize_bcs_risk_class,
 )
 from bond_analyzer.dcf import DCF_DEFAULT_GAP_THRESHOLD_PCT, run_dcf_valuation
+from bond_analyzer.market_data import (
+    fetch_bondization,
+    fetch_bonds_snapshot,
+    fetch_smartlab_bond_details,
+    fetch_zcyc_snapshot,
+)
 from bond_analyzer.moex_client import IssApiError, MoexIssClient
 from bond_analyzer.secure_store import keyring_available, load_bcs_credentials
 from bond_analyzer.smartlab_cache import CACHE_FILE as SMARTLAB_CACHE_FILE
 from bond_analyzer.smartlab_cache import load_smartlab_ratings_cache, save_smartlab_ratings_cache
 from bond_analyzer.smartlab_client import SmartlabFetchError, SmartlabRatingsClient
+from bond_analyzer.ui_shared import (
+    display_optional_value,
+    format_currency_label,
+    format_smartlab_section_label,
+    prepare_search_diagnostic_frame,
+    prepare_smartlab_detail_frame,
+)
 
 
 DISPLAY_COLUMNS = {
@@ -39,12 +52,19 @@ DISPLAY_COLUMNS = {
     "LISTLEVEL": "Уровень листинга",
     "rating": "Рейтинг (нормализованный)",
     "ytm_pct": "Доходность, %",
+    "custom_ytm_pct": "Своя доходность, %",
     "price_pct_nominal": "Цена, % от номинала",
+    "offer_price_pct_nominal": "Цена покупки OFFER, %",
+    "purchase_price_dirty_pct_nominal": "Цена покупки dirty, %",
     "COUPONPERCENT": "Купон, %",
     "COUPONVALUE": "Купон, значение",
     "COUPONPERIOD": "Период купона, дней",
     "NEXTCOUPON": "Следующий купон",
     "MATDATE": "Погашение",
+    "custom_settlement_date": "Settle T+2",
+    "custom_redemption_date": "Погашение (раб. день)",
+    "custom_days_to_redemption": "Срок от T+2, дней",
+    "custom_calc_reason": "Своя доходность: причина n/a",
     "years_to_maturity": "Срок до погашения, лет",
     "days_to_offer": "Дней до оферты",
     "duration_days": "Дюрация, дней",
@@ -92,6 +112,7 @@ DISPLAY_COLUMNS = {
     "SMARTLAB_URL": "Источник Smart-Lab",
     "SMARTLAB_FETCHED_AT_UTC": "Smart-Lab загрузка, UTC",
     "has_offer": "Есть оферта",
+    "custom_calc_is_eligible": "Своя доходность доступна",
     "has_call_option": "Callable",
     "has_put_option": "Puttable",
     "is_index_linked": "Индексируемая",
@@ -109,6 +130,7 @@ DEFAULT_DISPLAY_COLUMNS = [
     "SMARTLAB_SECTION",
     "rating",
     "ytm_pct",
+    "custom_ytm_pct",
     "COUPONPERCENT",
     "price_pct_nominal",
     "years_to_maturity",
@@ -125,6 +147,7 @@ DEFAULT_DISPLAY_COLUMNS = [
 SORT_OPTIONS = {
     "Композитный скор": "composite_score",
     "Доходность": "ytm_pct",
+    "Своя доходность (стакан/T+2)": "custom_ytm_pct",
     "Ликвидность": "liquidity_score",
     "Рейтинг": "rating_score",
     "Срок до погашения": "years_to_maturity",
@@ -137,27 +160,6 @@ SORT_OPTIONS = {
     "DCF fair clean price": "dcf_clean_price_pct",
     "Оценка (DCF)": "dcf_signal_order",
     "Implied PD 1Y": "implied_pd_1y_pct",
-}
-
-CURRENCY_LABELS = {
-    "SUR": "RUB",
-    "RUR": "RUB",
-    "RUB": "RUB",
-    "USD": "USD",
-    "EUR": "EUR",
-    "CNY": "CNY",
-    "CHF": "CHF",
-    "GBP": "GBP",
-    "KZT": "KZT",
-    "AED": "AED",
-}
-
-SMARTLAB_SECTION_LABELS = {
-    "ofz": "OFZ",
-    "subfed": "Subfed",
-    "bonds": "Corporate",
-    "cur_bonds": "Currency bonds",
-    "other_bonds": "Other bonds",
 }
 
 VALUATION_SIGNAL_ORDER = {
@@ -181,7 +183,7 @@ BCS_API_ONLY_MODE = "Только API (игнорировать кэш)"
 
 @st.cache_data(ttl=600)
 def load_bonds_snapshot() -> pd.DataFrame:
-    return MoexIssClient().fetch_bonds_snapshot()
+    return fetch_bonds_snapshot()
 
 
 @st.cache_data(ttl=900)
@@ -191,7 +193,7 @@ def load_cci_ratings(source_id: int | None) -> pd.DataFrame:
 
 @st.cache_data(ttl=900)
 def load_zcyc_snapshot() -> pd.DataFrame:
-    return MoexIssClient().fetch_zcyc_securities()
+    return fetch_zcyc_snapshot()
 
 
 @st.cache_data(ttl=1200)
@@ -202,7 +204,12 @@ def load_bcs_ratings(tickers: tuple[str, ...]) -> pd.DataFrame:
 
 @st.cache_data(ttl=86400)
 def load_bondization(secid: str) -> dict[str, pd.DataFrame]:
-    return MoexIssClient().fetch_bondization(secid)
+    return fetch_bondization(secid)
+
+
+@st.cache_data(ttl=3600)
+def load_smartlab_bond_details(identifier: str) -> dict[str, Any]:
+    return fetch_smartlab_bond_details(identifier)
 
 
 def main() -> None:
@@ -400,6 +407,8 @@ def main() -> None:
                 "это не агентский кредитный рейтинг."
             )
 
+    _render_smartlab_detail_lookup()
+
     data = enrich_bonds_dataframe(raw_data, ratings_df=ratings_df)
     if ratings_extra_df is not None and not ratings_extra_df.empty:
         merge_keys = [key for key in ["SECID", "ISIN"] if key in data.columns and key in ratings_extra_df.columns]
@@ -573,6 +582,8 @@ def main() -> None:
     signal_filter_col2.caption("Фильтр DCF активен после запуска расчета.")
 
     filtered = data.copy()
+    search_matches = pd.DataFrame()
+    exact_search_matches = pd.DataFrame()
     filtered = _apply_strategy(filtered, strategy)
 
     if search_text:
@@ -600,6 +611,12 @@ def main() -> None:
             .str.contains(needle, regex=False)
         )
         filtered = filtered[mask]
+        search_matches = filtered.copy()
+        exact_mask = (
+            filtered.get("SECID", pd.Series(index=filtered.index, dtype="string")).fillna("").astype(str).str.lower().eq(needle)
+            | filtered.get("ISIN", pd.Series(index=filtered.index, dtype="string")).fillna("").astype(str).str.lower().eq(needle)
+        )
+        exact_search_matches = filtered[exact_mask].copy()
 
     if currencies:
         filtered = filtered[filtered["CURRENCYID"].isin(currencies)]
@@ -678,6 +695,17 @@ def main() -> None:
         filtered = valuation_eligible[valuation_eligible["yield_gap_bps"].abs() < float(min_gap_bps)]
     if valuation_signal_filter != "Все" and "valuation_signal" in filtered.columns:
         filtered = filtered[filtered["valuation_signal"].eq(valuation_signal_filter)]
+    if search_text and filtered.empty:
+        diagnosis_frame = exact_search_matches if not exact_search_matches.empty else search_matches
+        if not diagnosis_frame.empty:
+            st.warning(
+                f"Поиск по `{search_text.strip()}` нашел бумагу в ISS, но текущие фильтры или режим оценки скрыли ее из итоговой таблицы."
+            )
+            st.dataframe(
+                prepare_search_diagnostic_frame(diagnosis_frame),
+                use_container_width=True,
+                hide_index=True,
+            )
 
     st.markdown("**DCF-модель (discounted cash flow)**")
     dcf_scope = "Текущий фильтр"
@@ -826,6 +854,11 @@ def main() -> None:
         filtered = filtered.sort_values(sort_key, ascending=not sort_desc, na_position="last")
 
     st.subheader("Результат")
+    st.caption(
+        "Колонка `Своя доходность, %` считается отдельно от MOEX YTM: по `OFFER` + НКД, "
+        "через `T+2`, с переносом погашения на ближайший рабочий день. "
+        "Расчет заполняется только для бумаг без оферты, с plain fixed coupon и рейтингом не ниже `BBB-`."
+    )
     metric1, metric2, metric3, metric4 = st.columns(4)
     metric1.metric("Найдено облигаций", f"{len(filtered):,}")
     metric2.metric("Медианная доходность", _fmt_percent(filtered["ytm_pct"].median()))
@@ -1029,6 +1062,42 @@ def _date_range_input(
     return (min_date, max_date)
 
 
+def _render_smartlab_detail_lookup() -> None:
+    with st.expander("Smart-Lab карточка по одной бумаге", expanded=False):
+        lookup_value = st.text_input(
+            "SECID Smart-Lab или полная ссылка",
+            key="smartlab_detail_lookup",
+            help="Например: `SU26250RMFS9` или `https://smart-lab.ru/q/bonds/SU26250RMFS9/`.",
+        )
+        fetch_col, clear_col = st.columns([1, 1])
+        if fetch_col.button("Загрузить Smart-Lab карточку", key="smartlab_detail_fetch"):
+            st.session_state["smartlab_detail_target"] = lookup_value.strip()
+        if clear_col.button("Очистить карточку", key="smartlab_detail_clear"):
+            st.session_state.pop("smartlab_detail_target", None)
+
+        target = str(st.session_state.get("smartlab_detail_target", "") or "").strip()
+        if not target:
+            return
+
+        try:
+            details = load_smartlab_bond_details(target)
+        except SmartlabFetchError as err:
+            st.error(f"Не удалось получить карточку Smart-Lab: {err}")
+            return
+
+        metric_cols = st.columns(4)
+        metric_cols[0].metric("Котировка, %", display_optional_value(details.get("SMARTLAB_PRICE_PCT")))
+        metric_cols[1].metric("Доходность, %", display_optional_value(details.get("SMARTLAB_YTM_PCT")))
+        metric_cols[2].metric("Следующий купон", display_optional_value(details.get("SMARTLAB_NEXT_COUPON_DATE")))
+        metric_cols[3].metric("Погашение", display_optional_value(details.get("SMARTLAB_MATURITY_DATE")))
+
+        summary = str(details.get("SMARTLAB_SUMMARY", "") or "").strip()
+        if summary:
+            st.caption(summary)
+
+        frame = prepare_smartlab_detail_frame(details)
+        if not frame.empty:
+            st.dataframe(frame, use_container_width=True, hide_index=True)
 def _clear_dcf_state() -> None:
     for key in [
         "dcf_signature",
@@ -1209,21 +1278,11 @@ def _is_bcs_cache_stale(meta: dict[str, Any], max_age_hours: int) -> bool:
 
 
 def _currency_label(value: Any) -> str:
-    if value is None or pd.isna(value):
-        return "n/a"
-    code = str(value).strip().upper()
-    if not code:
-        return "n/a"
-    return CURRENCY_LABELS.get(code, code)
+    return format_currency_label(value)
 
 
 def _smartlab_section_label(value: Any) -> str:
-    if value is None or pd.isna(value):
-        return "n/a"
-    key = str(value).strip().lower()
-    if not key:
-        return "n/a"
-    return SMARTLAB_SECTION_LABELS.get(key, key)
+    return format_smartlab_section_label(value)
 
 
 def _sorted_values(df: pd.DataFrame, column: str) -> list[str]:
