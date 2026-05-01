@@ -69,6 +69,163 @@ class MoexIssClient:
 
         return pd.concat(pages, ignore_index=True)
 
+    def search_securities(self, query: str) -> pd.DataFrame:
+        text = str(query or "").strip()
+        if not text:
+            return pd.DataFrame()
+        payload = self._get_json("/iss/securities.json", params={"iss.meta": "off", "q": text})
+        return self._block_to_df(payload, "securities")
+
+    def resolve_security_reference(self, identifier: str) -> dict[str, Any]:
+        lookup = _normalize_lookup_identifier(identifier)
+        if not lookup:
+            return {}
+
+        search_frame = self.search_securities(lookup)
+        if search_frame.empty:
+            return {}
+
+        match = _best_security_match(search_frame, lookup)
+        if match is None:
+            return {}
+
+        result = match.to_dict()
+        result["LOOKUP_IDENTIFIER"] = lookup
+        result["SECID"] = _text_or_none(match.get("secid"))
+        result["ISIN"] = _text_or_none(match.get("isin"))
+        result["EMITENT_ID"] = pd.to_numeric(match.get("emitent_id"), errors="coerce")
+        result["EMITENT_TITLE"] = _text_or_none(match.get("emitent_title"))
+        result["PRIMARY_BOARDID"] = _text_or_none(match.get("primary_boardid"))
+        result["GROUP"] = _text_or_none(match.get("group"))
+        result["TYPE"] = _text_or_none(match.get("type"))
+        return result
+
+    def fetch_public_credit_ratings(self, identifiers: list[str]) -> pd.DataFrame:
+        rows: list[dict[str, Any]] = []
+        for identifier in identifiers:
+            lookup = _normalize_lookup_identifier(identifier)
+            if not lookup:
+                continue
+            try:
+                row = self.fetch_public_credit_ratings_for_identifier(lookup)
+            except IssApiError:
+                raise
+            except Exception:
+                continue
+            if row:
+                rows.append(row)
+        if not rows:
+            return pd.DataFrame()
+        return pd.DataFrame(rows)
+
+    def fetch_public_credit_ratings_for_identifier(self, identifier: str) -> dict[str, Any]:
+        lookup = _normalize_lookup_identifier(identifier)
+        if not lookup:
+            return {}
+
+        reference = self.resolve_security_reference(lookup)
+        if not reference:
+            return {
+                "LOOKUP_IDENTIFIER": lookup,
+                "SECID": pd.NA,
+                "ISIN": pd.NA,
+                "EMITENT_ID": pd.NA,
+                "EMITENT_TITLE": pd.NA,
+                "MOEX_CCI_RATING": pd.NA,
+                "MOEX_CCI_RATING_SOURCE": pd.NA,
+                "MOEX_CCI_RATING_SCOPE": pd.NA,
+                "MOEX_ISSUE_RATING": pd.NA,
+                "MOEX_ISSUE_RATING_SOURCE": pd.NA,
+                "MOEX_ISSUE_RATING_COUNT": 0,
+                "MOEX_ISSUE_RATING_AGENCIES": pd.NA,
+                "MOEX_ISSUE_RATING_ROWS_JSON": "[]",
+                "MOEX_ISSUER_RATING": pd.NA,
+                "MOEX_ISSUER_RATING_SOURCE": pd.NA,
+                "MOEX_ISSUER_RATING_COUNT": 0,
+                "MOEX_ISSUER_RATING_AGENCIES": pd.NA,
+                "MOEX_ISSUER_RATING_ROWS_JSON": "[]",
+            }
+
+        emitent_id = pd.to_numeric(reference.get("EMITENT_ID"), errors="coerce")
+        isin = _text_or_none(reference.get("ISIN"))
+
+        issuer_rows = pd.DataFrame()
+        if pd.notna(emitent_id):
+            issuer_payload = self._get_json(
+                f"/iss/cci/rating/companies/ecbd_{int(emitent_id)}.json",
+                params={"iss.meta": "off"},
+            )
+            issuer_rows = self._block_to_df(issuer_payload, "cci_rating_companies")
+
+        issue_rows = pd.DataFrame()
+        if pd.notna(emitent_id) and isin:
+            issue_payload = self._get_json(
+                f"/iss/cci/rating/companies/ecbd_{int(emitent_id)}/securities/isin_{isin}.json",
+                params={"iss.meta": "off"},
+            )
+            issue_rows = self._block_to_df(issue_payload, "cci_rating_securities")
+
+        issuer_summary = _summarize_public_rating_rows(issuer_rows, scope="issuer")
+        issue_summary = _summarize_public_rating_rows(issue_rows, scope="issue")
+
+        primary_rating = issue_summary["rating"] if _text_or_none(issue_summary["rating"]) else issuer_summary["rating"]
+        primary_source = issue_summary["source"] if _text_or_none(issue_summary["rating"]) else issuer_summary["source"]
+        primary_scope = "issue" if _text_or_none(issue_summary["rating"]) else "issuer" if _text_or_none(issuer_summary["rating"]) else pd.NA
+
+        return {
+            "LOOKUP_IDENTIFIER": lookup,
+            "SECID": reference.get("SECID") or pd.NA,
+            "ISIN": isin or pd.NA,
+            "EMITENT_ID": int(emitent_id) if pd.notna(emitent_id) else pd.NA,
+            "EMITENT_TITLE": reference.get("EMITENT_TITLE") or pd.NA,
+            "MOEX_CCI_RATING": primary_rating,
+            "MOEX_CCI_RATING_SOURCE": primary_source,
+            "MOEX_CCI_RATING_SCOPE": primary_scope,
+            "MOEX_ISSUE_RATING": issue_summary["rating"],
+            "MOEX_ISSUE_RATING_SOURCE": issue_summary["source"],
+            "MOEX_ISSUE_RATING_COUNT": issue_summary["count"],
+            "MOEX_ISSUE_RATING_AGENCIES": issue_summary["agencies"],
+            "MOEX_ISSUE_RATING_ROWS_JSON": issue_summary["rows_json"],
+            "MOEX_ISSUER_RATING": issuer_summary["rating"],
+            "MOEX_ISSUER_RATING_SOURCE": issuer_summary["source"],
+            "MOEX_ISSUER_RATING_COUNT": issuer_summary["count"],
+            "MOEX_ISSUER_RATING_AGENCIES": issuer_summary["agencies"],
+            "MOEX_ISSUER_RATING_ROWS_JSON": issuer_summary["rows_json"],
+        }
+
+    def fetch_security_price_history(
+        self,
+        secid: str,
+        *,
+        market: str,
+        date_from: str,
+        date_to: str,
+        max_pages: int = 200,
+    ) -> pd.DataFrame:
+        pages: list[pd.DataFrame] = []
+        start = 0
+        market_name = str(market or "").strip().lower()
+        if market_name not in {"shares", "bonds"}:
+            raise IssApiError(f"Неподдерживаемый market для history: {market}")
+
+        for _ in range(max_pages):
+            payload = self._get_json(
+                f"/iss/history/engines/stock/markets/{market_name}/securities/{secid}.json",
+                params={"iss.meta": "off", "from": date_from, "till": date_to, "start": start},
+            )
+            page = self._block_to_df(payload, "history")
+            if page.empty:
+                break
+            pages.append(page)
+            next_start = self._next_start_from_cursor(payload)
+            if next_start is None or next_start <= start:
+                break
+            start = next_start
+
+        if not pages:
+            return pd.DataFrame()
+        return pd.concat(pages, ignore_index=True)
+
     def fetch_zcyc_securities(self, date: str | None = None) -> pd.DataFrame:
         params: dict[str, Any] = {"iss.meta": "off"}
         if date:
@@ -267,3 +424,138 @@ class MoexIssClient:
                 continue
             result[str(key)] = row[value_idx]
         return result
+
+
+def _summarize_public_rating_rows(frame: pd.DataFrame, *, scope: str) -> dict[str, Any]:
+    prepared = _prepare_public_rating_rows(frame, scope=scope)
+    if prepared.empty:
+        return {
+            "rating": pd.NA,
+            "source": pd.NA,
+            "count": 0,
+            "agencies": pd.NA,
+            "rows_json": "[]",
+        }
+
+    primary_candidates = prepared[prepared["rating_kind"].astype(str).eq("credit_rating")].copy()
+    if primary_candidates.empty:
+        primary_candidates = prepared.copy()
+    primary_candidates = primary_candidates.sort_values(
+        ["rating_date", "rating_publicate_date", "agency_name_short_ru"],
+        ascending=[False, False, True],
+        na_position="last",
+    )
+    primary = primary_candidates.iloc[0]
+
+    agencies = ", ".join(dict.fromkeys(prepared["agency_name_short_ru"].dropna().astype(str).tolist()))
+    source = f"MOEX {scope} ratings"
+    primary_agency = _text_or_none(primary.get("agency_name_short_ru"))
+    if primary_agency:
+        source = f"{source} ({primary_agency})"
+
+    json_frame = prepared[
+        [
+            "agency_name_short_ru",
+            "rating_level_name_short_ru",
+            "normalized_rating",
+            "rating_kind",
+            "rating_date",
+            "rating_publicate_date",
+        ]
+    ].copy()
+    for column in ["rating_date", "rating_publicate_date"]:
+        json_frame[column] = pd.to_datetime(json_frame[column], errors="coerce").dt.strftime("%Y-%m-%d")
+        json_frame[column] = json_frame[column].where(json_frame[column].notna(), None)
+    rows_json = json.dumps(json_frame.to_dict(orient="records"), ensure_ascii=False)
+
+    return {
+        "rating": primary.get("normalized_rating", pd.NA),
+        "source": source,
+        "count": int(len(prepared)),
+        "agencies": agencies or pd.NA,
+        "rows_json": rows_json,
+    }
+
+
+def _prepare_public_rating_rows(frame: pd.DataFrame, *, scope: str) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        return pd.DataFrame()
+
+    data = frame.copy()
+    data.columns = [str(column).lower() for column in data.columns]
+    required = {"agency_name_short_ru", "rating_level_name_short_ru"}
+    if required - set(data.columns):
+        return pd.DataFrame()
+
+    data["agency_name_short_ru"] = data["agency_name_short_ru"].apply(_text_or_none)
+    data["rating_level_name_short_ru"] = data["rating_level_name_short_ru"].apply(_text_or_none)
+    data["normalized_rating"] = data["rating_level_name_short_ru"].apply(_normalize_rating_safe)
+    data["rating_date"] = pd.to_datetime(data.get("rating_date"), errors="coerce")
+    data["rating_publicate_date"] = pd.to_datetime(data.get("rating_publicate_date"), errors="coerce")
+    data["agency_id"] = pd.to_numeric(data.get("agency_id"), errors="coerce")
+    data["rating_book_id"] = pd.to_numeric(data.get("rating_book_id"), errors="coerce")
+    data["rating_kind"] = data.apply(lambda row: _classify_rating_kind(row, scope=scope), axis=1)
+    data = data[data["normalized_rating"].notna()].copy()
+    if data.empty:
+        return pd.DataFrame()
+    return data.reset_index(drop=True)
+
+
+def _classify_rating_kind(row: pd.Series, *, scope: str) -> str:
+    agency_id = int(pd.to_numeric(row.get("agency_id"), errors="coerce")) if pd.notna(pd.to_numeric(row.get("agency_id"), errors="coerce")) else None
+    rating_book_id = int(pd.to_numeric(row.get("rating_book_id"), errors="coerce")) if pd.notna(pd.to_numeric(row.get("rating_book_id"), errors="coerce")) else None
+    if scope == "issuer" and (agency_id, rating_book_id) in {(3, 11), (5, 43)}:
+        return "self_assessment"
+    return "credit_rating"
+
+
+def _best_security_match(frame: pd.DataFrame, lookup: str) -> pd.Series | None:
+    if frame.empty:
+        return None
+    data = frame.copy()
+    data.columns = [str(column).lower() for column in data.columns]
+    for column in ["secid", "isin", "primary_boardid", "type", "group"]:
+        if column not in data.columns:
+            data[column] = pd.NA
+
+    data["match_score"] = 0
+    data["secid_norm"] = data["secid"].apply(_normalize_lookup_identifier)
+    data["isin_norm"] = data["isin"].apply(_normalize_lookup_identifier)
+    data["match_score"] += (data["isin_norm"].eq(lookup)).astype(int) * 80
+    data["match_score"] += (data["secid_norm"].eq(lookup)).astype(int) * 70
+    data["match_score"] += pd.to_numeric(data.get("is_traded"), errors="coerce").fillna(0).astype(int) * 10
+    data["primary_boardid_norm"] = data["primary_boardid"].apply(_text_or_none)
+    data["match_score"] += data["primary_boardid_norm"].notna().astype(int) * 5
+    data = data.sort_values(["match_score", "is_traded"], ascending=[False, False], na_position="last")
+    if data.empty or int(data.iloc[0]["match_score"]) <= 0:
+        return None
+    return data.iloc[0]
+
+
+def _normalize_lookup_identifier(value: Any) -> str | None:
+    text = _text_or_none(value)
+    if text is None:
+        return None
+    normalized = text.replace(" ", "").upper()
+    return normalized or None
+
+
+def _normalize_rating_safe(value: Any) -> str | Any:
+    from bond_analyzer.analytics import normalize_rating
+
+    rating = normalize_rating(value)
+    return rating if rating is not None else pd.NA
+
+
+def _text_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except TypeError:
+        pass
+    text = str(value).strip()
+    if not text or text.lower() == "nan":
+        return None
+    return text

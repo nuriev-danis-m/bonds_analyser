@@ -22,7 +22,7 @@ RATING_SOURCE_MODE_LABELS = {
     RATING_SOURCE_MODE_AUTO: "Auto (Smart-Lab -> MOEX -> BCS)",
     RATING_SOURCE_MODE_SMARTLAB: "Smart-Lab",
     RATING_SOURCE_MODE_BCS: "BCS",
-    RATING_SOURCE_MODE_MOEX: "MOEX CCI",
+    RATING_SOURCE_MODE_MOEX: "MOEX",
 }
 RATING_PROFILE_COLUMNS = [
     "ISSUE_RATING",
@@ -47,7 +47,7 @@ def apply_rating_selection(df: pd.DataFrame, source_mode: str = RATING_SOURCE_MO
     rows: list[dict[str, Any]] = []
     for _, row in data.iterrows():
         smartlab_issue = _smartlab_issue_candidate(row)
-        moex_issue = _candidate(row.get("MOEX_CCI_RATING"), "MOEX CCI")
+        moex_issue = _moex_issue_candidate(row)
         bcs_issue = _candidate(row.get("BCS_RATING"), row.get("BCS_RATING_SOURCE") or "BCS heuristic")
         issuer_rating, issuer_source = _resolve_issuer_rating(row)
 
@@ -101,10 +101,25 @@ def _smartlab_issue_candidate(row: pd.Series) -> tuple[Any, Any]:
 
 
 def _resolve_issuer_rating(row: pd.Series) -> tuple[Any, Any]:
+    moex_issuer = _candidate(row.get("MOEX_ISSUER_RATING"), row.get("MOEX_ISSUER_RATING_SOURCE") or "MOEX issuer ratings")
+    if _text_or_none(moex_issuer[0]) is not None:
+        return moex_issuer
     credit_bucket = _text_or_none(row.get("BCS_CREDIT_RATING"))
     if credit_bucket and credit_bucket in BCS_TO_INTERNAL_RATING:
         return BCS_TO_INTERNAL_RATING[credit_bucket], "BCS credit risk class"
     return pd.NA, pd.NA
+
+
+def _moex_issue_candidate(row: pd.Series) -> tuple[Any, Any]:
+    issue_candidate = _candidate(row.get("MOEX_ISSUE_RATING"), row.get("MOEX_ISSUE_RATING_SOURCE") or "MOEX issue ratings")
+    if _text_or_none(issue_candidate[0]) is not None:
+        return issue_candidate
+
+    issuer_candidate = _candidate(row.get("MOEX_ISSUER_RATING"), row.get("MOEX_ISSUER_RATING_SOURCE") or "MOEX issuer ratings")
+    if _text_or_none(issuer_candidate[0]) is not None:
+        return issuer_candidate
+
+    return _candidate(row.get("MOEX_CCI_RATING"), row.get("MOEX_CCI_RATING_SOURCE") or "MOEX ratings")
 
 
 def _first_present(candidates: list[tuple[Any, Any]]) -> tuple[Any, Any]:

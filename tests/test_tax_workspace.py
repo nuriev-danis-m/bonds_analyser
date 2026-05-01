@@ -1,23 +1,16 @@
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
-
 import pandas as pd
 
-
-def _load_portfolio_page_module():
-    page_path = Path(__file__).resolve().parents[1] / "pages" / "02_BCS_Portfolio.py"
-    spec = importlib.util.spec_from_file_location("portfolio_page_tax_test_module", page_path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
-portfolio_page = _load_portfolio_page_module()
+from bond_analyzer.tax_engine import (
+    TAX_REGIME_IIS_NEW,
+    TAX_REGIME_IIS_OLD,
+    TAX_REGIME_ORDINARY,
+    build_closed_positions_tax_summary,
+    build_tax_law_input_frame,
+    calc_russian_invest_tax,
+    infer_tax_regime_for_account,
+)
 
 ORDINARY_ACCOUNT_ID = "ACC_BROKER_MAIN"
 LEGACY_IIS_ACCOUNT_ID = "ACC/23-иис"
@@ -25,13 +18,13 @@ NEW_IIS_ACCOUNT_ID = "ACC/25-иис"
 
 
 def test_infer_tax_regime_for_account_distinguishes_regular_and_iis_regimes() -> None:
-    ordinary, _ = portfolio_page._infer_tax_regime_for_account(ORDINARY_ACCOUNT_ID)
-    legacy, _ = portfolio_page._infer_tax_regime_for_account(LEGACY_IIS_ACCOUNT_ID)
-    new_iis, note = portfolio_page._infer_tax_regime_for_account(NEW_IIS_ACCOUNT_ID)
+    ordinary, _ = infer_tax_regime_for_account(ORDINARY_ACCOUNT_ID)
+    legacy, _ = infer_tax_regime_for_account(LEGACY_IIS_ACCOUNT_ID)
+    new_iis, note = infer_tax_regime_for_account(NEW_IIS_ACCOUNT_ID)
 
-    assert ordinary == portfolio_page.TAX_REGIME_ORDINARY
-    assert legacy == portfolio_page.TAX_REGIME_IIS_OLD
-    assert new_iis == portfolio_page.TAX_REGIME_IIS_NEW
+    assert ordinary == TAX_REGIME_ORDINARY
+    assert legacy == TAX_REGIME_IIS_OLD
+    assert new_iis == TAX_REGIME_IIS_NEW
     assert "2025" in note
 
 
@@ -65,7 +58,7 @@ def test_build_closed_positions_tax_summary_groups_only_selected_account_and_rub
         ]
     )
 
-    summary = portfolio_page._build_closed_positions_tax_summary(closed_positions, account_id="ACC1")
+    summary = build_closed_positions_tax_summary(closed_positions, account_id="ACC1")
 
     assert summary["year"].tolist() == [2025]
     assert summary.iloc[0]["closed_positions_count"] == 2
@@ -90,7 +83,7 @@ def test_build_tax_law_input_frame_prefills_securities_result_from_pdf_history()
         ]
     )
 
-    frame = portfolio_page._build_tax_law_input_frame(
+    frame = build_tax_law_input_frame(
         pd.DataFrame(),
         [2025, 2024],
         closed_positions=closed_positions,
@@ -103,7 +96,7 @@ def test_build_tax_law_input_frame_prefills_securities_result_from_pdf_history()
 
 
 def test_calc_russian_invest_tax_uses_2025_threshold_2_4m() -> None:
-    result = portfolio_page._calc_russian_invest_tax(2025, 3_000_000.0)
+    result = calc_russian_invest_tax(2025, 3_000_000.0)
     assert result == 402_000.0
 
 

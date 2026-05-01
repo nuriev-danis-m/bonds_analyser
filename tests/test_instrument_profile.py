@@ -88,6 +88,10 @@ def test_build_unified_profile_view_contains_value_and_source_columns() -> None:
             "UNIFIED_PROFILE_SOURCES": "Smart-Lab, BCS",
             "rating": "AA",
             "RATING_SOURCE": "SMARTLAB_DETAIL",
+            "MOEX_ISSUE_RATING": "AA-",
+            "MOEX_ISSUE_RATING_SOURCE": "MOEX issue ratings (АКРА)",
+            "MOEX_ISSUER_RATING": "AAA",
+            "MOEX_ISSUER_RATING_SOURCE": "MOEX issuer ratings (НКР)",
             "BCS_RATING": "A",
             "BCS_RATING_SOURCE": "BCS_API_HEURISTIC",
             "purchase_date": "2026-04-01",
@@ -105,6 +109,12 @@ def test_build_unified_profile_view_contains_value_and_source_columns() -> None:
     name_row = view[view["Поле"].astype(str).eq("Название")].iloc[0]
     assert name_row["Значение"] == "ВТБ БО-01"
     assert name_row["Источник"] == "Smart-Lab detail"
+    moex_issue_row = view[view["Поле"].astype(str).eq("MOEX рейтинг выпуска")].iloc[0]
+    assert moex_issue_row["Значение"] == "AA-"
+    assert moex_issue_row["Источник"] == "MOEX issue ratings (АКРА)"
+    moex_issuer_row = view[view["Поле"].astype(str).eq("MOEX рейтинг эмитента")].iloc[0]
+    assert moex_issuer_row["Значение"] == "AAA"
+    assert moex_issuer_row["Источник"] == "MOEX issuer ratings (НКР)"
 
 
 if __name__ == "__main__":

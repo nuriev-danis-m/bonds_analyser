@@ -3,11 +3,11 @@ from __future__ import annotations
 import html
 import math
 import re
-from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -16,7 +16,6 @@ from bond_analyzer.analytics import RATING_SCALE, enrich_bonds_dataframe, normal
 from bond_analyzer.bcs_client import BcsApiError, BcsTradeApiClient
 from bond_analyzer.bcs_report_parser import pdftotext_available
 from bond_analyzer.bcs_report_store import (
-    BcsReportStoreError,
     import_bcs_report,
     load_imported_bcs_reports,
     reconcile_live_portfolio_with_imported_reports,
@@ -27,22 +26,46 @@ from bond_analyzer.codex_cli import (
     run_codex_financial_analysis,
 )
 from bond_analyzer.dcf import DCF_DEFAULT_GAP_THRESHOLD_PCT, run_dcf_valuation
-from bond_analyzer.instrument_profile import build_unified_profile_view, build_unified_security_profile
-from bond_analyzer.instrument_registry import (
-    attach_registry_to_portfolio,
-    build_instrument_registry,
-    build_registry_warnings,
-    save_instrument_registry_cache,
+from bond_analyzer.instrument_profile import build_unified_profile_view
+from bond_analyzer.market_data import (
+    fetch_bondization,
+    fetch_bonds_snapshot,
+    fetch_public_credit_ratings,
+    fetch_security_archive_info,
+    fetch_security_dividends,
+    fetch_security_indices,
+    fetch_security_price_history,
+    fetch_security_reference,
+    fetch_shares_snapshot,
+    fetch_smartlab_bond_details,
+    fetch_zcyc_snapshot,
 )
-from bond_analyzer.moex_client import IssApiError, MoexIssClient
+from bond_analyzer.moex_client import IssApiError
+from bond_analyzer.performance_engine import build_account_performance_result, build_live_account_value_summary
+from bond_analyzer.portfolio_enrichment import (
+    attach_bcs_instrument_metadata,
+    attach_moex_cci_ratings,
+    build_rating_selection_warnings,
+    collect_registry_identifiers,
+    load_moex_archive_lookup,
+    prepare_moex_cci_ratings,
+)
+from bond_analyzer.portfolio_transformers import (
+    attach_universe_to_positions,
+    bond_instrument_mask,
+    build_cash_summary,
+    enrich_stock_portfolio,
+    finalize_portfolio,
+    position_name_from_row,
+    prepare_other_portfolio,
+    prepare_portfolio_positions,
+    slice_by_instrument,
+    stock_instrument_mask,
+)
 from bond_analyzer.rating_engine import (
-    RATING_SOURCE_MODE_AUTO,
-    RATING_SOURCE_MODE_BCS,
     RATING_SOURCE_MODE_LABELS,
     RATING_SOURCE_MODE_MOEX,
-    RATING_SOURCE_MODE_OPTIONS,
     RATING_SOURCE_MODE_SMARTLAB,
-    apply_rating_selection,
 )
 from bond_analyzer.secure_store import (
     CredentialStoreError,
@@ -57,6 +80,42 @@ from bond_analyzer.secure_store import (
 )
 from bond_analyzer.smartlab_cache import load_smartlab_ratings_cache
 from bond_analyzer.smartlab_client import SmartlabFetchError, SmartlabRatingsClient
+from bond_analyzer.tax_engine import (
+    TAX_LEGAL_NOTES,
+    TAX_REGIME_IIS_NEW,
+    TAX_REGIME_IIS_OLD,
+    TAX_REGIME_LABELS,
+    TAX_REGIME_OPTIONS,
+    TAX_REGIME_ORDINARY,
+    apply_tax_regime_defaults,
+    build_closed_positions_tax_summary,
+    build_russian_tax_year_summary,
+    build_tax_law_input_frame,
+    calc_russian_invest_tax,
+    extract_available_tax_years,
+    filter_tax_payments_by_period,
+    infer_tax_regime_for_account,
+    merge_tax_law_input_frames,
+    resolve_tax_period_defaults,
+)
+from bond_analyzer.ui_shared import format_bond_group_label, format_currency_label, format_smartlab_section_label
+from bond_analyzer.workspace_builder import (
+    WorkspaceBuildDeps,
+    apply_payment_summary_to_state,
+    build_portfolio_page_state,
+)
+from bond_analyzer.workspace_context import (
+    PortfolioPageState,
+    build_workspace_title,
+    load_bcs_instrument_metadata_for_profiles,
+)
+from bond_analyzer.workspace_pdf_reports import render_pdf_reports_tab
+from bond_analyzer.workspace_service import (
+    WorkspaceSessionRequest,
+    WorkspaceSnapshotRequest,
+    build_workspace_session,
+    load_workspace_snapshots,
+)
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -139,27 +198,6 @@ DEFAULT_DISPLAY_COLUMNS = [
     "dcf_signal",
 ]
 
-CURRENCY_LABELS = {
-    "SUR": "RUB",
-    "RUR": "RUB",
-    "RUB": "RUB",
-    "USD": "USD",
-    "EUR": "EUR",
-    "CNY": "CNY",
-    "CHF": "CHF",
-    "GBP": "GBP",
-    "KZT": "KZT",
-    "AED": "AED",
-}
-
-SMARTLAB_SECTION_LABELS = {
-    "ofz": "OFZ",
-    "subfed": "Subfed",
-    "bonds": "Corporate",
-    "cur_bonds": "Currency bonds",
-    "other_bonds": "Other bonds",
-}
-
 SECTOR_KEYWORDS = {
     "финанс": "Финансы",
     "нефти и газа": "Нефть и газ",
@@ -187,43 +225,6 @@ INVESTMENT_GRADE = set(RATING_SCALE[:10])
 COMPLEX_BOND_FLAGS = ["has_offer", "has_call_option", "has_put_option", "is_amortizing", "is_floating_coupon", "is_index_linked"]
 TAXABLE_PAYMENT_EVENT_TYPES = {"Купон", "Дивиденд (реестр)"}
 PRINCIPAL_PAYMENT_EVENT_TYPES = {"Погашение", "Амортизация"}
-BOND_LIKE_INSTRUMENT_TYPES = {"BONDS", "EURO_BONDS"}
-TAX_REGIME_ORDINARY = "ordinary_broker"
-TAX_REGIME_IIS_OLD = "iis_legacy_219_1"
-TAX_REGIME_IIS_NEW = "iis_2024_219_2"
-TAX_REGIME_OPTIONS = [TAX_REGIME_ORDINARY, TAX_REGIME_IIS_OLD, TAX_REGIME_IIS_NEW]
-TAX_REGIME_LABELS = {
-    TAX_REGIME_ORDINARY: "Обычный брокерский счет",
-    TAX_REGIME_IIS_OLD: "ИИС до 01.01.2024 (ст. 219.1 НК РФ)",
-    TAX_REGIME_IIS_NEW: "ИИС с 01.01.2024 (ст. 219.2 НК РФ)",
-}
-TAX_LEGAL_NOTES = [
-    {
-        "topic": "Старый ИИС и вычет на взносы",
-        "effective_from": "до 01.01.2024",
-        "summary": "ФНС указывает, что по ст. 219.1 инвестиционный вычет по взносам на ИИС предоставляется в сумме внесенных средств, но не более 400 000 RUB в год.",
-        "source_url": "https://www.nalog.gov.ru/rn77/about_fts/about_nalog/13429887/",
-    },
-    {
-        "topic": "Новый режим ИИС / ДСГ",
-        "effective_from": "с 01.01.2024",
-        "summary": "ФНС подтверждает, что для ИИС, открытых начиная с 01.01.2024, применяется ст. 219.2 о долгосрочных сбережениях; для ИИС, открытых в 2024 году, был special case выбора режима по заявлению до 30.04.2025.",
-        "source_url": "https://www.nalog.gov.ru/rn77/about_fts/about_nalog/15791261/",
-    },
-    {
-        "topic": "Ставки НДФЛ по ценным бумагам",
-        "effective_from": "с 01.01.2025",
-        "summary": "ФНС указывает для доходов по операциям с ценными бумагами специальную прогрессивную шкалу 13%/15% с порогом 2,4 млн RUB.",
-        "source_url": "https://www.nalog.gov.ru/new2025/",
-    },
-    {
-        "topic": "Перенос убытков по ценным бумагам",
-        "effective_from": "действующий режим",
-        "summary": "ФНС указывает, что убытки по операциям с ценными бумагами можно переносить на будущие налоговые периоды в пределах 10 лет.",
-        "source_url": "https://www.nalog.gov.ru/rn77/taxation/taxes/ndfl/nalog_vichet/nv_ubit/",
-    },
-]
-
 AGENT_EXPORT_DESCRIPTIONS = {
     "summary": "Агрегированные метрики портфеля на момент выгрузки.",
     "positions": "Полный снимок текущих позиций портфеля с обогащением из BCS, MOEX и Smart-Lab.",
@@ -311,43 +312,8 @@ AGENT_EXPORT_FIELD_DESCRIPTIONS = {
     "description": "Описание поля или секции.",
 }
 
-
-@dataclass
-class PortfolioPageState:
-    profile_ids: list[str]
-    profile_names: dict[str, str]
-    accounts: list[str]
-    account_label: str
-    portfolio_raw: pd.DataFrame
-    positions: pd.DataFrame
-    cash: pd.DataFrame
-    portfolio: pd.DataFrame
-    bond_portfolio: pd.DataFrame
-    stock_portfolio: pd.DataFrame
-    other_portfolio: pd.DataFrame
-    cash_summary: pd.DataFrame
-    bond_universe: pd.DataFrame
-    share_universe: pd.DataFrame
-    total_securities_value: float
-    total_cash_value: float
-    total_portfolio_value: float
-    total_bond_value: float
-    total_stock_value: float
-    total_other_value: float
-    total_pl: float
-    bondization_payloads: dict[str, dict[str, pd.DataFrame]]
-    bond_preload_status: pd.DataFrame
-    bond_preload_warnings: pd.DataFrame
-    reconciliation_warnings: pd.DataFrame
-    reconciliation_logs: pd.DataFrame
-    rating_source_mode: str
-    rating_status_message: str | None
-    rating_warnings: pd.DataFrame
-    instrument_registry: pd.DataFrame
-    instrument_registry_meta: dict[str, Any]
-    instrument_registry_warnings: pd.DataFrame
-
-
+PORTFOLIO_RATING_SOURCE_MODE_OPTIONS = [RATING_SOURCE_MODE_SMARTLAB, RATING_SOURCE_MODE_MOEX]
+PORTFOLIO_DEFAULT_RATING_SOURCE_MODE = RATING_SOURCE_MODE_MOEX
 @st.cache_data(ttl=60)
 def load_bcs_portfolio_snapshot(profile_id: str) -> pd.DataFrame:
     profile = load_bcs_credential_profile(profile_id=profile_id)
@@ -387,48 +353,58 @@ def load_bcs_instrument_metadata(profile_id: str, tickers: tuple[str, ...]) -> p
 
 
 @st.cache_data(ttl=3600)
-def load_moex_cci_ratings() -> pd.DataFrame:
-    return MoexIssClient().fetch_cci_agg_ratings()
+def load_moex_cci_ratings(identifiers: tuple[str, ...]) -> pd.DataFrame:
+    return fetch_public_credit_ratings(list(identifiers))
 
 
 @st.cache_data(ttl=86400)
 def load_moex_security_archive_info(identifier: str) -> dict[str, Any]:
-    return MoexIssClient().fetch_security_archive_info(identifier)
+    return fetch_security_archive_info(identifier)
+
+
+@st.cache_data(ttl=86400)
+def load_moex_security_reference(identifier: str) -> dict[str, Any]:
+    return fetch_security_reference(identifier)
+
+
+@st.cache_data(ttl=86400)
+def load_moex_security_price_history(secid: str, market: str, date_from: str, date_to: str) -> pd.DataFrame:
+    return fetch_security_price_history(secid, market=market, date_from=date_from, date_to=date_to)
 
 
 @st.cache_data(ttl=600)
 def load_bonds_snapshot() -> pd.DataFrame:
-    return MoexIssClient().fetch_bonds_snapshot()
+    return fetch_bonds_snapshot()
 
 
 @st.cache_data(ttl=600)
 def load_shares_snapshot() -> pd.DataFrame:
-    return MoexIssClient().fetch_shares_snapshot()
+    return fetch_shares_snapshot()
 
 
 @st.cache_data(ttl=600)
 def load_zcyc_snapshot() -> pd.DataFrame:
-    return MoexIssClient().fetch_zcyc_securities()
+    return fetch_zcyc_snapshot()
 
 
 @st.cache_data(ttl=86400)
 def load_bondization(secid: str) -> dict[str, pd.DataFrame]:
-    return MoexIssClient().fetch_bondization(secid)
+    return fetch_bondization(secid)
 
 
 @st.cache_data(ttl=86400)
 def load_security_dividends(secid: str) -> pd.DataFrame:
-    return MoexIssClient().fetch_security_dividends(secid)
+    return fetch_security_dividends(secid)
 
 
 @st.cache_data(ttl=86400)
 def load_security_indices(secid: str) -> pd.DataFrame:
-    return MoexIssClient().fetch_security_indices(secid)
+    return fetch_security_indices(secid)
 
 
 @st.cache_data(ttl=86400)
 def load_smartlab_bond_details(secid: str) -> dict[str, Any]:
-    return SmartlabRatingsClient().fetch_bond_details(secid)
+    return fetch_smartlab_bond_details(secid)
 
 
 @st.cache_data(ttl=30)
@@ -495,11 +471,14 @@ def main() -> None:
         load_bcs_instrument_metadata.clear()
         load_moex_cci_ratings.clear()
         load_moex_security_archive_info.clear()
+        load_moex_security_reference.clear()
+        load_moex_security_price_history.clear()
         load_bonds_snapshot.clear()
         load_shares_snapshot.clear()
         load_analyzed_bond_universe.clear()
         load_prepared_share_universe.clear()
         load_bondization.clear()
+        load_security_dividends.clear()
         load_smartlab_bond_details.clear()
         st.rerun()
     if action_col2.button("Добавить API ключ", key="bcs_open_add_profile"):
@@ -546,16 +525,19 @@ def main() -> None:
         return
 
     with st.spinner("Загрузка портфелей BCS по выбранным подключениям..."):
-        portfolio_raw, loaded_profile_ids, snapshot_errors = _load_combined_portfolio_snapshots(selected_profile_ids)
+        snapshot_result = load_workspace_snapshots(
+            WorkspaceSnapshotRequest(profile_ids=selected_profile_ids),
+            snapshot_loader=load_bcs_portfolio_snapshot,
+        )
 
-    for message in snapshot_errors:
+    for message in snapshot_result.snapshot_errors:
         st.warning(message)
 
-    if portfolio_raw.empty:
+    if snapshot_result.portfolio_raw.empty:
         st.info("BCS API не вернул позиции или деньги по выбранным подключениям.")
         return
 
-    account_options = sorted(portfolio_raw.get("account", pd.Series(dtype="object")).dropna().astype(str).unique().tolist())
+    account_options = snapshot_result.account_options
     selected_accounts: list[str] = []
     if account_options:
         selected_accounts = st.multiselect(
@@ -579,61 +561,68 @@ def main() -> None:
         step=30,
         key="bcs_horizon_days",
     )
+    normalized_rating_source_mode = _coerce_portfolio_rating_source_mode(st.session_state.get("bcs_rating_source_mode"))
+    if st.session_state.get("bcs_rating_source_mode") != normalized_rating_source_mode:
+        st.session_state["bcs_rating_source_mode"] = normalized_rating_source_mode
+
     rating_source_mode = st.selectbox(
         "Источник рейтинга для текущих позиций",
-        options=RATING_SOURCE_MODE_OPTIONS,
-        index=RATING_SOURCE_MODE_OPTIONS.index(RATING_SOURCE_MODE_AUTO),
+        options=PORTFOLIO_RATING_SOURCE_MODE_OPTIONS,
+        index=PORTFOLIO_RATING_SOURCE_MODE_OPTIONS.index(normalized_rating_source_mode),
         format_func=lambda mode: RATING_SOURCE_MODE_LABELS.get(mode, mode),
         key="bcs_rating_source_mode",
-        help="Auto пытается использовать Smart-Lab, затем MOEX CCI и затем BCS. Явные режимы не подменяют источник скрытым fallback.",
+        help="Для отображения доступны только Smart-Lab и MOEX. Карточка выбранной бумаги отдельно показывает MOEX-рейтинг, если он доступен.",
     )
-
-    moex_cci_ratings = pd.DataFrame()
-    rating_status_message: str | None = None
-    if rating_source_mode in {RATING_SOURCE_MODE_AUTO, RATING_SOURCE_MODE_MOEX}:
-        try:
-            with st.spinner("Загрузка рейтингов MOEX CCI для выбранного режима..."):
-                moex_cci_ratings = _prepare_moex_cci_ratings(load_moex_cci_ratings())
-        except IssApiError as err:
-            rating_status_message = f"MOEX CCI недоступен: {err}"
 
     try:
         with st.spinner("Подготовка агрегированного портфеля и рыночных данных..."):
-            state = _build_portfolio_page_state(
-                portfolio_raw=portfolio_raw,
-                selected_profile_ids=loaded_profile_ids or selected_profile_ids,
-                selected_accounts=selected_accounts,
-                profiles_by_id=profiles_by_id,
-                imported_reports=imported_reports,
-                rating_source_mode=rating_source_mode,
-                moex_cci_ratings=moex_cci_ratings,
-                rating_status_message=rating_status_message,
+            workspace_session = build_workspace_session(
+                WorkspaceSessionRequest(
+                    snapshot_result=snapshot_result,
+                    selected_accounts=selected_accounts,
+                    profiles_by_id=profiles_by_id,
+                    imported_reports=imported_reports,
+                    rating_source_mode=rating_source_mode,
+                    horizon_days=horizon_days,
+                ),
+                workspace_builder_deps=_workspace_build_deps(),
+                workspace_state_builder=build_portfolio_page_state,
+                moex_cci_loader=load_moex_cci_ratings,
+                moex_cci_prepare=prepare_moex_cci_ratings,
+                make_bondization_fetcher=_make_preloaded_bondization_fetcher,
+                upcoming_payments_builder=lambda state, bondization_fetcher, horizon_days: _build_upcoming_payments(
+                    bond_portfolio=state.bond_portfolio,
+                    stock_portfolio=state.stock_portfolio,
+                    bondization_fetcher=bondization_fetcher,
+                    dividends_fetcher=load_security_dividends,
+                    horizon_days=horizon_days,
+                ),
+                payment_summary_builder=_next_payment_by_security,
+                payment_summary_applier=lambda state, payment_summary: apply_payment_summary_to_state(
+                    state,
+                    payment_summary,
+                    bond_instrument_mask=bond_instrument_mask,
+                    stock_instrument_mask=stock_instrument_mask,
+                ),
             )
     except (IssApiError, BcsApiError) as err:
         st.error(str(err))
         return
 
+    state = workspace_session.state
+
     if state.positions.empty and state.cash.empty:
         st.info("В выбранных счетах нет позиций и денежных остатков.")
         return
 
-    title_slot.title(_build_workspace_title(state))
+    title_slot.title(build_workspace_title(state))
     _render_bond_preload_notice(state)
     _render_pdf_reconciliation_notice(state)
     _render_rating_source_notice(state)
     _render_instrument_registry_notice(state)
 
-    bondization_fetcher = _make_preloaded_bondization_fetcher(state.bondization_payloads)
-    upcoming_payments = _build_upcoming_payments(
-        bond_portfolio=state.bond_portfolio,
-        stock_portfolio=state.stock_portfolio,
-        bondization_fetcher=bondization_fetcher,
-        dividends_fetcher=load_security_dividends,
-        horizon_days=horizon_days,
-    )
-    payment_summary = _next_payment_by_security(upcoming_payments)
-    if not payment_summary.empty:
-        _apply_payment_summary_to_state(state, payment_summary)
+    bondization_fetcher = workspace_session.bondization_fetcher
+    upcoming_payments = workspace_session.upcoming_payments
 
     dcf_signature, dcf_results, dcf_meta = _restore_saved_dcf_results(state)
     if not dcf_results.empty:
@@ -648,9 +637,9 @@ def main() -> None:
             profiles=profiles,
             profiles_by_id=profiles_by_id,
             selected_profile_ids=selected_profile_ids,
-            loaded_profile_ids=loaded_profile_ids,
+            loaded_profile_ids=snapshot_result.loaded_profile_ids,
             state=state,
-            snapshot_errors=snapshot_errors,
+            snapshot_errors=snapshot_result.snapshot_errors,
         )
 
     with overview_tab:
@@ -683,7 +672,15 @@ def main() -> None:
         )
 
     with pdf_tab:
-        _render_pdf_reports_tab(imported_reports)
+        render_pdf_reports_tab(
+            imported_reports,
+            load_imported_reports_cached=load_imported_bcs_reports_cached,
+            import_report=import_bcs_report,
+            pdftotext_available_fn=pdftotext_available,
+            format_number=_fmt_num,
+            format_percent=_fmt_percent,
+            format_days=_fmt_days,
+        )
 
     with tools_tab:
         _render_tools_tab(
@@ -697,6 +694,13 @@ def _show_bcs_flash_message() -> None:
     flash = str(st.session_state.pop("bcs_flash_message", "") or "").strip()
     if flash:
         st.success(flash)
+
+
+def _coerce_portfolio_rating_source_mode(value: Any) -> str:
+    normalized = str(value or "").strip().upper()
+    if normalized in PORTFOLIO_RATING_SOURCE_MODE_OPTIONS:
+        return normalized
+    return PORTFOLIO_DEFAULT_RATING_SOURCE_MODE
 
 
 def _default_selected_profile_ids(profiles: list[BcsCredentialProfile]) -> list[str]:
@@ -714,200 +718,54 @@ def _format_profile_option(profile_id: str, profiles_by_id: dict[str, BcsCredent
     return f"{profile.name} [{source_tag}{default_tag}]"
 
 
-def _build_workspace_title(state: PortfolioPageState) -> str:
-    if not state.accounts:
-        accounts_part = "общий snapshot"
-    else:
-        accounts_part = f"{len(state.accounts)} счетов" if len(state.accounts) != 1 else f"счет #{state.accounts[0]}"
-    profiles_part = f"{len(state.profile_ids)} API-ключей"
-    return f"BCS Workspace: {accounts_part}, {profiles_part}"
-
-
-def _load_combined_portfolio_snapshots(
-    profile_ids: list[str],
-) -> tuple[pd.DataFrame, list[str], list[str]]:
-    frames: list[pd.DataFrame] = []
-    loaded_profile_ids: list[str] = []
-    errors: list[str] = []
-
-    for profile_id in profile_ids:
-        try:
-            frame = load_bcs_portfolio_snapshot(profile_id)
-        except BcsApiError as err:
-            errors.append(f"{profile_id}: {err}")
-            continue
-
-        if frame.empty:
-            continue
-
-        loaded_profile_ids.append(profile_id)
-        frames.append(frame)
-
-    if not frames:
-        return pd.DataFrame(), loaded_profile_ids, errors
-
-    combined = pd.concat(frames, ignore_index=True, sort=False)
-    priority_map = {profile_id: idx for idx, profile_id in enumerate(profile_ids)}
-    combined["profile_priority"] = combined.get("credential_profile_id", pd.Series(index=combined.index, dtype="object")).map(priority_map).fillna(9999)
-
-    dedup_keys = [column for column in ["account", "type", "ticker", "instrumentType", "currency", "board"] if column in combined.columns]
-    if dedup_keys:
-        combined = combined.sort_values(dedup_keys + ["profile_priority"], ascending=True, na_position="last")
-        combined = combined.drop_duplicates(subset=dedup_keys, keep="first")
-
-    return combined.drop(columns=["profile_priority"], errors="ignore").reset_index(drop=True), loaded_profile_ids, errors
-
-
-def _load_stock_metadata_for_profiles(profile_ids: list[str], tickers: tuple[str, ...]) -> pd.DataFrame:
-    if not tickers:
-        return pd.DataFrame()
-
-    for profile_id in profile_ids:
-        try:
-            meta = load_bcs_stock_metadata(profile_id, tickers)
-        except BcsApiError:
-            continue
-        if not meta.empty:
-            return meta
-    return pd.DataFrame()
-
-
-def _load_bcs_instrument_metadata_for_profiles(profile_ids: list[str], tickers: tuple[str, ...]) -> pd.DataFrame:
-    if not tickers:
-        return pd.DataFrame()
-
-    for profile_id in profile_ids:
-        try:
-            meta = load_bcs_instrument_metadata(profile_id, tickers)
-        except BcsApiError:
-            continue
-        if not meta.empty:
-            return meta
-    return pd.DataFrame()
-
-
-def _build_portfolio_page_state(
-    *,
-    portfolio_raw: pd.DataFrame,
-    selected_profile_ids: list[str],
-    selected_accounts: list[str],
-    profiles_by_id: dict[str, BcsCredentialProfile],
-    imported_reports: dict[str, pd.DataFrame],
-    rating_source_mode: str,
-    moex_cci_ratings: pd.DataFrame | None,
-    rating_status_message: str | None,
-) -> PortfolioPageState:
-    portfolio_filtered = portfolio_raw.copy()
-    if selected_accounts and "account" in portfolio_filtered.columns:
-        portfolio_filtered = portfolio_filtered[portfolio_filtered["account"].astype(str).isin(selected_accounts)].copy()
-
-    cash = portfolio_filtered[portfolio_filtered["type"].astype(str).eq("moneyLimit")].copy()
-    positions = portfolio_filtered[portfolio_filtered["type"].astype(str).eq("depoLimit")].copy()
-    positions = _prepare_portfolio_positions(positions)
-
-    bond_positions = positions[_bond_instrument_mask(positions)].copy()
-    stock_positions = positions[_stock_instrument_mask(positions)].copy()
-    other_positions = positions[~(_bond_instrument_mask(positions) | _stock_instrument_mask(positions))].copy()
-
-    bond_universe = pd.DataFrame()
-    share_universe = pd.DataFrame()
-    if not positions.empty:
-        bond_universe = load_analyzed_bond_universe()
-        share_universe = load_prepared_share_universe()
-
-    bcs_instrument_meta = pd.DataFrame()
-    position_tickers = tuple(sorted(positions["SECID"].dropna().astype(str).unique().tolist()))
-    if position_tickers:
-        bcs_instrument_meta = _load_bcs_instrument_metadata_for_profiles(selected_profile_ids, position_tickers)
-
-    bond_portfolio = _attach_universe_to_positions(bond_positions, bond_universe)
-    bond_portfolio = _attach_bcs_instrument_metadata(bond_portfolio, bcs_instrument_meta)
-    (
-        bond_portfolio,
-        bond_universe,
-        bondization_payloads,
-        bond_preload_status,
-        bond_preload_warnings,
-    ) = _preload_bond_portfolio_data(bond_portfolio, bond_universe)
-    stock_portfolio = _attach_universe_to_positions(stock_positions, share_universe)
-    stock_portfolio = _attach_bcs_instrument_metadata(stock_portfolio, bcs_instrument_meta)
-    stock_portfolio = _enrich_stock_portfolio(stock_portfolio)
-    other_portfolio = _prepare_other_portfolio(other_positions)
-    other_portfolio = _attach_bcs_instrument_metadata(other_portfolio, bcs_instrument_meta)
-
-    total_securities_value = float(pd.to_numeric(positions.get("currentValueRub"), errors="coerce").fillna(0.0).sum())
-    total_cash_value = float(pd.to_numeric(cash.get("currentValueRub"), errors="coerce").fillna(0.0).sum())
-    total_portfolio_value = total_securities_value + total_cash_value
-    total_bond_value = float(pd.to_numeric(bond_positions.get("currentValueRub"), errors="coerce").fillna(0.0).sum())
-    total_stock_value = float(pd.to_numeric(stock_positions.get("currentValueRub"), errors="coerce").fillna(0.0).sum())
-    total_other_value = float(pd.to_numeric(other_positions.get("currentValueRub"), errors="coerce").fillna(0.0).sum())
-    total_pl = float(pd.to_numeric(positions.get("unrealizedPL"), errors="coerce").fillna(0.0).sum())
-
-    portfolio = pd.concat([bond_portfolio, stock_portfolio, other_portfolio], ignore_index=True, sort=False)
-    portfolio = _finalize_portfolio(portfolio, total_portfolio_value)
-    portfolio, reconciliation_warnings, reconciliation_logs = reconcile_live_portfolio_with_imported_reports(portfolio, imported_reports)
-    portfolio = build_unified_security_profile(portfolio)
-    portfolio = _attach_moex_cci_ratings(portfolio, moex_cci_ratings)
-    portfolio = apply_rating_selection(portfolio, source_mode=rating_source_mode)
-    rating_warnings = _build_rating_selection_warnings(portfolio, rating_source_mode)
-    moex_archive_lookup = _load_moex_archive_lookup(_collect_registry_identifiers(portfolio, imported_reports))
-    instrument_registry = build_instrument_registry(portfolio, imported_reports, moex_archive_lookup)
-    instrument_registry_meta = save_instrument_registry_cache(instrument_registry)
-    instrument_registry_warnings = build_registry_warnings(instrument_registry)
-    portfolio = attach_registry_to_portfolio(portfolio, instrument_registry)
-    bond_portfolio = portfolio[_bond_instrument_mask(portfolio)].copy()
-    stock_portfolio = portfolio[_stock_instrument_mask(portfolio)].copy()
-    cash_summary = _build_cash_summary(cash)
-
-    account_values = portfolio_filtered.get("account", pd.Series(dtype="object")).dropna().astype(str).unique().tolist()
-    accounts = sorted(account_values)
-    profile_names = {profile_id: profiles_by_id.get(profile_id).name if profile_id in profiles_by_id else profile_id for profile_id in selected_profile_ids}
-
-    return PortfolioPageState(
-        profile_ids=selected_profile_ids,
-        profile_names=profile_names,
-        accounts=accounts,
-        account_label=", ".join(accounts),
-        portfolio_raw=portfolio_filtered,
-        positions=positions,
-        cash=cash,
-        portfolio=portfolio,
-        bond_portfolio=bond_portfolio,
-        stock_portfolio=stock_portfolio,
-        other_portfolio=other_portfolio,
-        cash_summary=cash_summary,
-        bond_universe=bond_universe,
-        share_universe=share_universe,
-        total_securities_value=total_securities_value,
-        total_cash_value=total_cash_value,
-        total_portfolio_value=total_portfolio_value,
-        total_bond_value=total_bond_value,
-        total_stock_value=total_stock_value,
-        total_other_value=total_other_value,
-        total_pl=total_pl,
-        bondization_payloads=bondization_payloads,
-        bond_preload_status=bond_preload_status,
-        bond_preload_warnings=bond_preload_warnings,
-        reconciliation_warnings=reconciliation_warnings,
-        reconciliation_logs=reconciliation_logs,
-        rating_source_mode=rating_source_mode,
-        rating_status_message=rating_status_message,
-        rating_warnings=rating_warnings,
-        instrument_registry=instrument_registry,
-        instrument_registry_meta=instrument_registry_meta,
-        instrument_registry_warnings=instrument_registry_warnings,
+def _workspace_build_deps() -> WorkspaceBuildDeps:
+    return WorkspaceBuildDeps(
+        prepare_portfolio_positions=prepare_portfolio_positions,
+        bond_instrument_mask=bond_instrument_mask,
+        stock_instrument_mask=stock_instrument_mask,
+        load_analyzed_bond_universe=load_analyzed_bond_universe,
+        load_prepared_share_universe=load_prepared_share_universe,
+        load_bcs_instrument_metadata_for_profiles=lambda profile_ids, tickers: load_bcs_instrument_metadata_for_profiles(
+            profile_ids,
+            tickers,
+            load_bcs_instrument_metadata,
+        ),
+        attach_universe_to_positions=attach_universe_to_positions,
+        attach_bcs_instrument_metadata=attach_bcs_instrument_metadata,
+        preload_bond_portfolio_data=_preload_bond_portfolio_data,
+        enrich_stock_portfolio=lambda df: enrich_stock_portfolio(
+            df,
+            first_not_null=_first_not_null,
+            indices_loader=load_security_indices,
+            sector_inferer=_infer_sector_from_indices,
+        ),
+        prepare_other_portfolio=lambda df: prepare_other_portfolio(
+            df,
+            currency_label=_currency_label,
+            position_name_resolver=position_name_from_row,
+        ),
+        finalize_portfolio=lambda df, total_portfolio_value: finalize_portfolio(
+            df,
+            total_portfolio_value,
+            currency_label=_currency_label,
+            smartlab_section_label=_smartlab_section_label,
+            bond_mask=bond_instrument_mask,
+            position_name_resolver=position_name_from_row,
+        ),
+        reconcile_live_portfolio_with_imported_reports=reconcile_live_portfolio_with_imported_reports,
+        attach_moex_cci_ratings=attach_moex_cci_ratings,
+        build_rating_selection_warnings=lambda portfolio, rating_source_mode: build_rating_selection_warnings(
+            portfolio,
+            rating_source_mode,
+            bond_mask=bond_instrument_mask,
+        ),
+        collect_registry_identifiers=collect_registry_identifiers,
+        load_moex_archive_lookup=lambda identifiers: load_moex_archive_lookup(
+            identifiers,
+            archive_loader=load_moex_security_archive_info,
+        ),
+        build_cash_summary=lambda cash: build_cash_summary(cash, currency_label=_currency_label),
     )
-
-
-def _apply_payment_summary_to_state(state: PortfolioPageState, payment_summary: pd.DataFrame) -> None:
-    if payment_summary.empty:
-        return
-    drop_columns = [column for column in payment_summary.columns if column != "SECID" and column in state.portfolio.columns]
-    portfolio = state.portfolio.drop(columns=drop_columns, errors="ignore")
-    portfolio = portfolio.merge(payment_summary, on="SECID", how="left")
-    state.portfolio = portfolio
-    state.bond_portfolio = portfolio[_bond_instrument_mask(portfolio)].copy()
-    state.stock_portfolio = portfolio[_stock_instrument_mask(portfolio)].copy()
 
 
 def _render_bond_preload_notice(state: PortfolioPageState) -> None:
@@ -973,177 +831,11 @@ def _render_pdf_reconciliation_notice(state: PortfolioPageState) -> None:
             )
 
 
-def _attach_bcs_instrument_metadata(df: pd.DataFrame, meta: pd.DataFrame | None) -> pd.DataFrame:
-    if df.empty or meta is None or meta.empty:
-        return df.copy()
-
-    data = df.copy()
-    bcs_meta = meta.copy()
-    rename_map = {"ISIN": "BCS_ISIN"}
-    bcs_meta = bcs_meta.rename(columns=rename_map)
-    merge_columns = [column for column in bcs_meta.columns if column == "SECID" or column not in data.columns]
-    if "SECID" not in merge_columns:
-        merge_columns.insert(0, "SECID")
-    return data.merge(bcs_meta[merge_columns].drop_duplicates(subset=["SECID"], keep="first"), on="SECID", how="left")
-
-
-def _normalize_registry_identifier(value: Any) -> str | None:
-    if value is None:
-        return None
-    try:
-        if pd.isna(value):
-            return None
-    except TypeError:
-        pass
-    text = str(value).strip().replace(" ", "").upper()
-    if not text or text == "NAN":
-        return None
-    return text
-
-
-def _collect_registry_identifiers(portfolio: pd.DataFrame, imported_reports: dict[str, pd.DataFrame] | None) -> list[str]:
-    identifiers: list[str] = []
-    if portfolio is not None and not portfolio.empty:
-        for column in ["UNIFIED_ISIN", "BCS_ISIN", "SECID"]:
-            if column in portfolio.columns:
-                identifiers.extend(value for value in (_normalize_registry_identifier(item) for item in portfolio[column].tolist()) if value)
-    bundle = imported_reports or {}
-    for frame_name in ["open_positions", "closed_positions"]:
-        frame = bundle.get(frame_name, pd.DataFrame()).copy() if isinstance(bundle, dict) else pd.DataFrame()
-        if frame.empty:
-            continue
-        for column in ["suggested_ticker", "parsed_ticker", "ticker"]:
-            if column in frame.columns:
-                identifiers.extend(value for value in (_normalize_registry_identifier(item) for item in frame[column].tolist()) if value)
-    return sorted(dict.fromkeys(identifiers))
-
-
-def _load_moex_archive_lookup(identifiers: list[str]) -> pd.DataFrame:
-    if not identifiers:
-        return pd.DataFrame()
-    rows: list[dict[str, Any]] = []
-    for identifier in identifiers:
-        try:
-            info = load_moex_security_archive_info(identifier)
-        except IssApiError:
-            continue
-        if info:
-            rows.append(info)
-    if not rows:
-        return pd.DataFrame()
-    return pd.DataFrame(rows)
-
-
-def _prepare_moex_cci_ratings(df: pd.DataFrame) -> pd.DataFrame:
-    if df.empty:
-        return pd.DataFrame(columns=["SECID", "ISIN", "MOEX_CCI_RATING", "MOEX_CCI_RATING_SOURCE"])
-
-    data = df.copy()
-    data.columns = [str(column).upper() for column in data.columns]
-    secid_col = _first_existing_column(list(data.columns), ["SECID", "SECURITY_ID", "SECURITYID", "SEC_CODE"])
-    isin_col = _first_existing_column(list(data.columns), ["ISIN", "SECURITY_ISIN", "ISIN_CODE"])
-    rating_col = _first_existing_column(
-        list(data.columns),
-        ["RATING", "RATING_LEVEL", "RATING_VALUE", "RATING_CODE", "AGGREGATE_RATING", "COMPOSITE_RATING", "LEVEL_NAME"],
-    )
-    if rating_col is None:
-        return pd.DataFrame(columns=["SECID", "ISIN", "MOEX_CCI_RATING", "MOEX_CCI_RATING_SOURCE"])
-
-    prepared = pd.DataFrame(index=data.index)
-    prepared["SECID"] = data[secid_col] if secid_col else pd.Series(index=data.index, dtype="object")
-    prepared["ISIN"] = data[isin_col] if isin_col else pd.Series(index=data.index, dtype="object")
-    prepared["MOEX_CCI_RATING"] = data[rating_col].apply(normalize_rating)
-    prepared["MOEX_CCI_RATING_SOURCE"] = "MOEX CCI"
-    prepared = prepared[prepared["MOEX_CCI_RATING"].notna()].copy()
-    if prepared.empty:
-        return pd.DataFrame(columns=["SECID", "ISIN", "MOEX_CCI_RATING", "MOEX_CCI_RATING_SOURCE"])
-    if "SECID" in prepared.columns:
-        prepared["SECID"] = prepared["SECID"].astype(str).str.strip()
-    if "ISIN" in prepared.columns:
-        prepared["ISIN"] = prepared["ISIN"].astype(str).str.strip()
-    return prepared.drop_duplicates(subset=[column for column in ["SECID", "ISIN"] if column in prepared.columns], keep="first")
-
-
-def _attach_moex_cci_ratings(df: pd.DataFrame, cci: pd.DataFrame | None) -> pd.DataFrame:
-    data = df.copy()
-    for column in ["MOEX_CCI_RATING", "MOEX_CCI_RATING_SOURCE"]:
-        if column not in data.columns:
-            data[column] = pd.NA
-    if data.empty or cci is None or cci.empty:
-        return data
-
-    secid_frame = cci.copy()
-    if "SECID" in secid_frame.columns:
-        secid_frame = secid_frame[secid_frame["SECID"].astype(str).str.strip().ne("")].copy()
-    if not secid_frame.empty and "SECID" in secid_frame.columns:
-        secid_merge = secid_frame[["SECID", "MOEX_CCI_RATING", "MOEX_CCI_RATING_SOURCE"]].drop_duplicates(subset=["SECID"], keep="first")
-        data = data.merge(secid_merge, on="SECID", how="left", suffixes=("", "_SECID"))
-        data["MOEX_CCI_RATING"] = data["MOEX_CCI_RATING"].combine_first(data.get("MOEX_CCI_RATING_SECID"))
-        data["MOEX_CCI_RATING_SOURCE"] = data["MOEX_CCI_RATING_SOURCE"].combine_first(data.get("MOEX_CCI_RATING_SOURCE_SECID"))
-        data = data.drop(columns=["MOEX_CCI_RATING_SECID", "MOEX_CCI_RATING_SOURCE_SECID"], errors="ignore")
-
-    isin_key = "UNIFIED_ISIN" if "UNIFIED_ISIN" in data.columns else "ISIN"
-    if isin_key in data.columns and "ISIN" in cci.columns:
-        isin_merge = cci[["ISIN", "MOEX_CCI_RATING", "MOEX_CCI_RATING_SOURCE"]].copy()
-        isin_merge = isin_merge[isin_merge["ISIN"].astype(str).str.strip().ne("")].drop_duplicates(subset=["ISIN"], keep="first")
-        data = data.merge(isin_merge, left_on=isin_key, right_on="ISIN", how="left", suffixes=("", "_ISIN"))
-        data["MOEX_CCI_RATING"] = data["MOEX_CCI_RATING"].combine_first(data.get("MOEX_CCI_RATING_ISIN"))
-        data["MOEX_CCI_RATING_SOURCE"] = data["MOEX_CCI_RATING_SOURCE"].combine_first(data.get("MOEX_CCI_RATING_SOURCE_ISIN"))
-        data = data.drop(columns=["ISIN_ISIN", "MOEX_CCI_RATING_ISIN", "MOEX_CCI_RATING_SOURCE_ISIN"], errors="ignore")
-
-    return data
-
-
-def _build_rating_selection_warnings(portfolio: pd.DataFrame, rating_source_mode: str) -> pd.DataFrame:
-    if portfolio.empty:
-        return pd.DataFrame(columns=["Тикер", "Название", "Режим", "Проблема"])
-
-    bond_portfolio = portfolio[_bond_instrument_mask(portfolio)].copy()
-    if bond_portfolio.empty:
-        return pd.DataFrame(columns=["Тикер", "Название", "Режим", "Проблема"])
-
-    mode = str(rating_source_mode or RATING_SOURCE_MODE_AUTO).upper()
-    rows: list[dict[str, Any]] = []
-    for _, row in bond_portfolio.iterrows():
-        if pd.notna(row.get("ISSUE_RATING")):
-            continue
-        secid = str(row.get("SECID") or "").strip()
-        name = str(row.get("UNIFIED_NAME") or row.get("POSITION_NAME") or "").strip()
-        if mode == RATING_SOURCE_MODE_SMARTLAB:
-            problem = "По выбранному источнику Smart-Lab рейтинг выпуска не найден."
-        elif mode == RATING_SOURCE_MODE_MOEX:
-            problem = "По выбранному источнику MOEX CCI рейтинг выпуска не найден."
-        elif mode == RATING_SOURCE_MODE_BCS:
-            problem = "По выбранному источнику BCS рейтинг выпуска не найден."
-        else:
-            problem = "Auto не нашел рейтинг выпуска ни в Smart-Lab, ни в MOEX CCI, ни в BCS."
-        rows.append(
-            {
-                "Тикер": secid or pd.NA,
-                "Название": name or pd.NA,
-                "Режим": RATING_SOURCE_MODE_LABELS.get(mode, mode),
-                "Проблема": problem,
-            }
-        )
-    if not rows:
-        return pd.DataFrame(columns=["Тикер", "Название", "Режим", "Проблема"])
-    return pd.DataFrame(rows)
-
-
-def _first_existing_column(columns: list[str], candidates: list[str]) -> str | None:
-    lookup = {str(column).upper(): column for column in columns}
-    for candidate in candidates:
-        found = lookup.get(str(candidate).upper())
-        if found is not None:
-            return found
-    return None
-
-
 def _render_rating_source_notice(state: PortfolioPageState) -> None:
     if state.portfolio.empty:
         return
 
-    bond_portfolio = state.portfolio[_bond_instrument_mask(state.portfolio)].copy()
+    bond_portfolio = state.portfolio[bond_instrument_mask(state.portfolio)].copy()
     total_bonds = len(bond_portfolio)
     if total_bonds <= 0:
         return
@@ -1218,10 +910,10 @@ def _apply_dcf_results_to_state(state: PortfolioPageState, dcf_results: pd.DataF
     portfolio = state.portfolio.drop(columns=[column for column in merge_columns if column in state.portfolio.columns], errors="ignore")
     portfolio = portfolio.merge(dcf_results, on=["SECID", "BOARDID"], how="left")
     portfolio = _add_signal_annotation_columns(portfolio)
-    portfolio["POSITION_NAME"] = portfolio.apply(_position_name_from_row, axis=1)
+    portfolio["POSITION_NAME"] = portfolio.apply(position_name_from_row, axis=1)
     state.portfolio = portfolio
-    state.bond_portfolio = portfolio[_bond_instrument_mask(portfolio)].copy()
-    state.stock_portfolio = portfolio[_stock_instrument_mask(portfolio)].copy()
+    state.bond_portfolio = portfolio[bond_instrument_mask(portfolio)].copy()
+    state.stock_portfolio = portfolio[stock_instrument_mask(portfolio)].copy()
 
 
 def _render_accounts_tab(
@@ -1429,19 +1121,99 @@ def _render_overview_tab(state: PortfolioPageState) -> None:
             )
 
 
+def _build_performance_chart_frame(series: pd.DataFrame, metrics: dict[str, str]) -> pd.DataFrame:
+    if series.empty:
+        return pd.DataFrame(columns=["date", "series", "value"])
+    available_metrics = [column for column in metrics if column in series.columns]
+    if not available_metrics:
+        return pd.DataFrame(columns=["date", "series", "value"])
+    frame = series[["date", *available_metrics]].copy()
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+    frame = frame.dropna(subset=["date"])
+    frame = frame.melt(id_vars="date", var_name="metric", value_name="value")
+    frame["series"] = frame["metric"].map(metrics)
+    frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
+    frame = frame.dropna(subset=["series", "value"]).sort_values(["series", "date"]).reset_index(drop=True)
+    return frame[["date", "series", "value"]]
+
+
+def _render_interactive_performance_chart(
+    chart_frame: pd.DataFrame,
+    *,
+    title: str,
+    y_title: str,
+    value_format: str,
+) -> None:
+    if chart_frame.empty:
+        st.info(f"{title}: нет данных для построения графика.")
+        return
+
+    selection = alt.selection_point(fields=["series"], bind="legend")
+    chart = (
+        alt.Chart(chart_frame, title=title)
+        .mark_line()
+        .encode(
+            x=alt.X("date:T", title="Дата"),
+            y=alt.Y("value:Q", title=y_title),
+            color=alt.Color("series:N", title="Линия"),
+            opacity=alt.condition(selection, alt.value(1.0), alt.value(0.14)),
+            tooltip=[
+                alt.Tooltip("date:T", title="Дата"),
+                alt.Tooltip("series:N", title="Линия"),
+                alt.Tooltip("value:Q", title=y_title, format=value_format),
+            ],
+        )
+        .add_params(selection)
+        .interactive()
+        .properties(height=360)
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+
+def _normalize_date_range_value(value: Any, default_start: date, default_end: date) -> tuple[date, date]:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        start_value, end_value = value
+    else:
+        start_value, end_value = value, default_end
+    start_date = pd.Timestamp(start_value).date() if start_value else default_start
+    end_date = pd.Timestamp(end_value).date() if end_value else default_end
+    if end_date < start_date:
+        start_date, end_date = end_date, start_date
+    return start_date, end_date
+
+
 def _render_performance_tab(*, state: PortfolioPageState, imported_reports: dict[str, pd.DataFrame]) -> None:
     st.subheader("Доходность счета")
+    st.caption(
+        "Вкладка считает доходность самостоятельно: PDF используется только для открытий и закрытий позиций, "
+        "а цены, купоны и дивиденды берутся из MOEX ISS."
+    )
+    st.caption("Легенду графиков можно нажимать, чтобы временно скрывать отдельные линии.")
 
-    performance_history = _build_account_performance_history(imported_reports, selected_accounts=state.accounts)
-    live_summary = _build_live_account_value_summary(state.portfolio_raw)
+    live_summary = build_live_account_value_summary(state.portfolio_raw)
+    open_positions = imported_reports.get("open_positions", pd.DataFrame()).copy()
+    closed_positions = imported_reports.get("closed_positions", pd.DataFrame()).copy()
+    imported_accounts = (
+        set(open_positions.get("account_id", pd.Series(dtype="object")).dropna().astype(str).tolist())
+        | set(closed_positions.get("account_id", pd.Series(dtype="object")).dropna().astype(str).tolist())
+    )
+    account_options = [str(account) for account in state.accounts if str(account).strip()]
+    if not account_options:
+        st.info("В выбранном workspace нет счетов для расчета доходности.")
+        return
 
-    if performance_history.empty:
+    selected_account = st.selectbox(
+        "Счёт для анализа доходности",
+        options=account_options,
+        key="bcs_performance_selected_account",
+    )
+
+    if selected_account not in imported_accounts:
         st.info(
-            "По выбранным live-счетам пока нет импортированных PDF-отчетов с `account_summary`, "
-            "поэтому историческую кривую доходности построить нельзя."
+            "По выбранному счету еще нет импортированных PDF-отчетов с открытыми/закрытыми позициями. "
+            "Сначала загрузи PDF BCS для этого счета."
         )
         if not live_summary.empty:
-            st.caption("Ниже показан только текущий live snapshot BCS по выбранным счетам.")
             st.dataframe(
                 live_summary.rename(
                     columns={
@@ -1456,115 +1228,181 @@ def _render_performance_tab(*, state: PortfolioPageState, imported_reports: dict
             )
         return
 
-    account_options = performance_history["account_id"].dropna().astype(str).drop_duplicates().tolist()
-    selected_account = st.selectbox(
-        "Счёт для анализа доходности",
-        options=account_options,
-        key="bcs_performance_selected_account",
+    result = build_account_performance_result(
+        imported_reports,
+        account_id=selected_account,
+        end_date=date.today(),
+        reference_loader=load_moex_security_reference,
+        price_history_loader=load_moex_security_price_history,
+        bondization_loader=load_bondization,
+        dividends_loader=load_security_dividends,
+        live_portfolio_raw=state.portfolio_raw,
     )
 
-    account_history = performance_history[performance_history["account_id"].astype(str).eq(selected_account)].copy()
-    if account_history.empty:
-        st.info("По выбранному счету нет истории доходности.")
+    if result.series.empty:
+        st.warning(
+            "Модель не смогла построить историческую кривую по выбранному счету. "
+            "Проверь unresolved-инструменты и наличие истории MOEX."
+        )
+        if not result.unresolved_positions.empty:
+            st.dataframe(
+                result.unresolved_positions.rename(
+                    columns={
+                        "identifier": "Идентификатор",
+                        "instrument_name": "Инструмент",
+                        "reason": "Причина",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
         return
 
-    account_history = account_history.sort_values(["period_end", "source_name"]).reset_index(drop=True)
-    latest_row = account_history.iloc[-1]
-    live_row = live_summary[live_summary["account_id"].astype(str).eq(selected_account)].copy()
-    live_value = pd.to_numeric(live_row["current_live_value_rub"], errors="coerce").iloc[0] if not live_row.empty else pd.NA
-    latest_pdf_value = pd.to_numeric(latest_row.get("assets_end"), errors="coerce")
-    live_gap = float(live_value - latest_pdf_value) if pd.notna(live_value) and pd.notna(latest_pdf_value) else pd.NA
-    last_period_end = pd.to_datetime(latest_row.get("period_end"), errors="coerce")
-    stale_days = (date.today() - last_period_end.date()).days if pd.notna(last_period_end) else None
+    full_series = result.series.copy()
+    full_series["date"] = pd.to_datetime(full_series["date"], errors="coerce")
+    full_series = full_series.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+    series_start = full_series["date"].iloc[0].date()
+    series_end = full_series["date"].iloc[-1].date()
 
-    st.caption(
-        f"История строится по импортированным PDF summary на даты окончания отчетов. "
-        f"Последний импортированный PDF по счету заканчивается {last_period_end.date().isoformat() if pd.notna(last_period_end) else 'n/a'}."
+    selected_range = st.date_input(
+        "Период графика",
+        value=(series_start, series_end),
+        min_value=series_start,
+        max_value=series_end,
+        key=f"bcs_performance_date_range_{selected_account}",
     )
-    if stale_days is not None:
-        st.caption(f"Разрыв между последним PDF и сегодняшним днем: {stale_days} дн.")
+    range_start, range_end = _normalize_date_range_value(selected_range, series_start, series_end)
+    filtered_series = full_series[
+        full_series["date"].dt.date.between(range_start, range_end)
+    ].copy()
+    if filtered_series.empty:
+        st.info("В выбранном диапазоне нет данных.")
+        return
+
+    latest_row = full_series.iloc[-1]
+    diagnostics = result.diagnostics
+    payouts_total = (
+        float(pd.to_numeric(result.payout_events.get("cashflow_rub"), errors="coerce").fillna(0.0).sum())
+        if not result.payout_events.empty
+        else 0.0
+    )
 
     metric_col1, metric_col2, metric_col3, metric_col4, metric_col5 = st.columns(5)
-    metric_col1.metric("Импортов по счету", f"{len(account_history):,}")
-    metric_col2.metric("Активы на конец PDF, RUB", _fmt_num(latest_pdf_value))
-    metric_col3.metric("Финрезультат PDF, RUB", _fmt_num(pd.to_numeric(latest_row.get("financial_result_rub"), errors='coerce')))
-    metric_col4.metric("Доходность PDF, %", _fmt_percent(pd.to_numeric(latest_row.get("financial_result_pct_effective"), errors="coerce")))
-    metric_col5.metric("Текущий live value, RUB", _fmt_num(pd.to_numeric(live_value, errors="coerce")))
+    metric_col1.metric("Модельная стоимость счета, RUB", _fmt_num(pd.to_numeric(latest_row.get("equity_rub"), errors="coerce")))
+    metric_col2.metric("Доходность модели, %", _fmt_percent(pd.to_numeric(latest_row.get("return_pct"), errors="coerce")))
+    metric_col3.metric("Вложенные средства, RUB", _fmt_num(pd.to_numeric(latest_row.get("cumulative_funding_rub"), errors="coerce")))
+    metric_col4.metric("Рыночная стоимость бумаг, RUB", _fmt_num(pd.to_numeric(latest_row.get("market_value_rub"), errors="coerce")))
+    metric_col5.metric("Кэш модели, RUB", _fmt_num(pd.to_numeric(latest_row.get("cash_rub"), errors="coerce")))
 
-    metric_col6, metric_col7, metric_col8, metric_col9 = st.columns(4)
-    metric_col6.metric("Чистое фондирование, RUB", _fmt_num(pd.to_numeric(latest_row.get("net_funding_rub"), errors="coerce")))
-    metric_col7.metric("Выплаты, RUB", _fmt_num(pd.to_numeric(latest_row.get("payouts"), errors="coerce")))
-    metric_col8.metric("Комиссии, RUB", _fmt_num(pd.to_numeric(latest_row.get("fees"), errors="coerce")))
-    metric_col9.metric("Разница live vs PDF, RUB", _fmt_num(pd.to_numeric(live_gap, errors="coerce")))
+    metric_col6, metric_col7, metric_col8, metric_col9, metric_col10 = st.columns(5)
+    metric_col6.metric("P/L модели, RUB", _fmt_num(pd.to_numeric(latest_row.get("pnl_rub"), errors="coerce")))
+    metric_col7.metric("Купоны и дивиденды, RUB", _fmt_num(payouts_total))
+    metric_col8.metric("Live value BCS, RUB", _fmt_num(pd.to_numeric(diagnostics.get("live_total_value_rub"), errors="coerce")))
+    metric_col9.metric("Gap live vs модель, RUB", _fmt_num(pd.to_numeric(diagnostics.get("live_vs_modeled_gap_rub"), errors="coerce")))
+    metric_col10.metric("Проблемных инструментов", f"{int(diagnostics.get('unresolved_positions', 0)):,}")
 
-    if len(account_history) < 2:
-        st.info(
-            "В кеше по этому счету только один PDF-отчет. Snapshot-метрики уже доступны, "
-            "но полноценная историческая кривая появится после загрузки нескольких отчетов за разные даты."
-        )
-    else:
-        rub_chart = account_history[
-            ["period_end", "assets_end", "financial_result_rub", "net_funding_rub"]
-        ].rename(
-            columns={
-                "period_end": "Дата отчета",
-                "assets_end": "Активы на конец, RUB",
-                "financial_result_rub": "Финрезультат, RUB",
-                "net_funding_rub": "Чистое фондирование, RUB",
-            }
-        )
-        rub_chart["Дата отчета"] = pd.to_datetime(rub_chart["Дата отчета"], errors="coerce")
-        rub_chart = rub_chart.dropna(subset=["Дата отчета"]).set_index("Дата отчета")
-        st.line_chart(rub_chart, use_container_width=True)
-
-        pct_chart = account_history[
-            ["period_end", "financial_result_pct_effective"]
-        ].rename(
-            columns={
-                "period_end": "Дата отчета",
-                "financial_result_pct_effective": "Доходность, %",
-            }
-        )
-        pct_chart["Дата отчета"] = pd.to_datetime(pct_chart["Дата отчета"], errors="coerce")
-        pct_chart = pct_chart.dropna(subset=["Дата отчета"]).set_index("Дата отчета")
-        st.line_chart(pct_chart, use_container_width=True)
-
-    history_view = account_history[
-        [
-            column
-            for column in [
-                "source_name",
-                "period_start",
-                "period_end",
-                "assets_start",
-                "assets_end",
-                "deposits",
-                "withdrawals",
-                "payouts",
-                "fees",
-                "net_funding_rub",
-                "financial_result_rub",
-                "financial_result_pct_effective",
-            ]
-            if column in account_history.columns
-        ]
-    ].rename(
-        columns={
-            "source_name": "Файл",
-            "period_start": "Период с",
-            "period_end": "Период по",
-            "assets_start": "Активы на начало, RUB",
-            "assets_end": "Активы на конец, RUB",
-            "deposits": "Пополнения, RUB",
-            "withdrawals": "Выводы, RUB",
-            "payouts": "Выплаты, RUB",
-            "fees": "Комиссии, RUB",
-            "net_funding_rub": "Чистое фондирование, RUB",
-            "financial_result_rub": "Финрезультат, RUB",
-            "financial_result_pct_effective": "Доходность, %",
-        }
+    st.caption(
+        f"Модельный горизонт: {series_start.isoformat()} -> {series_end.isoformat()}. "
+        f"На графиках сейчас показан диапазон {range_start.isoformat()} -> {range_end.isoformat()}."
     )
-    st.dataframe(history_view, use_container_width=True, hide_index=True)
+
+    rub_chart_frame = _build_performance_chart_frame(
+        filtered_series,
+        {
+            "equity_rub": "Стоимость счета",
+            "market_value_rub": "Рыночная стоимость бумаг",
+            "cash_rub": "Кэш",
+            "cumulative_funding_rub": "Вложенные средства",
+            "pnl_rub": "P/L",
+        },
+    )
+    pct_chart_frame = _build_performance_chart_frame(
+        filtered_series,
+        {
+            "return_pct": "Доходность, %",
+        },
+    )
+
+    _render_interactive_performance_chart(
+        rub_chart_frame,
+        title="Доходность счета в RUB",
+        y_title="RUB",
+        value_format=",.2f",
+    )
+    _render_interactive_performance_chart(
+        pct_chart_frame,
+        title="Доходность счета в процентах",
+        y_title="%",
+        value_format=".2f",
+    )
+
+    if not result.unresolved_positions.empty:
+        st.warning("Часть бумаг не попала в модель полностью. Причины показаны ниже.")
+        st.dataframe(
+            result.unresolved_positions.rename(
+                columns={
+                    "identifier": "Идентификатор",
+                    "instrument_name": "Инструмент",
+                    "reason": "Причина",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    diagnostics_view = pd.DataFrame(
+        [
+            {"Параметр": "Live total value, RUB", "Значение": diagnostics.get("live_total_value_rub")},
+            {"Параметр": "Live cash, RUB", "Значение": diagnostics.get("live_cash_rub")},
+            {"Параметр": "Model equity, RUB", "Значение": diagnostics.get("modeled_equity_rub")},
+            {"Параметр": "Model cash, RUB", "Значение": diagnostics.get("modeled_cash_rub")},
+            {"Параметр": "Model market value, RUB", "Значение": diagnostics.get("modeled_market_value_rub")},
+            {"Параметр": "Gap live vs model, RUB", "Значение": diagnostics.get("live_vs_modeled_gap_rub")},
+            {"Параметр": "Resolved positions", "Значение": diagnostics.get("resolved_positions")},
+            {"Параметр": "Unresolved positions", "Значение": diagnostics.get("unresolved_positions")},
+        ]
+    )
+    st.dataframe(diagnostics_view, use_container_width=True, hide_index=True)
+
+    with st.expander("События модели"):
+        if result.trade_events.empty and result.payout_events.empty:
+            st.info("В модели нет trade/payout событий.")
+        else:
+            trade_col, payout_col = st.columns(2)
+            with trade_col:
+                st.caption("Сделки из PDF")
+                st.dataframe(
+                    result.trade_events.rename(
+                        columns={
+                            "date": "Дата",
+                            "identifier": "Идентификатор",
+                            "secid": "SECID",
+                            "instrument_name": "Инструмент",
+                            "event_type": "Событие",
+                            "cashflow_rub": "Денежный поток, RUB",
+                            "quantity": "Количество",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            with payout_col:
+                st.caption("Купоны и дивиденды из MOEX")
+                st.dataframe(
+                    result.payout_events.rename(
+                        columns={
+                            "date": "Дата",
+                            "identifier": "Идентификатор",
+                            "secid": "SECID",
+                            "instrument_name": "Инструмент",
+                            "event_type": "Событие",
+                            "cashflow_rub": "Денежный поток, RUB",
+                            "quantity": "Количество",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
 
 def _render_taxes_tab(
@@ -1591,7 +1429,7 @@ def _render_taxes_tab(
         key="bcs_tax_selected_account",
     )
 
-    inferred_regime, inference_note = _infer_tax_regime_for_account(selected_account)
+    inferred_regime, inference_note = infer_tax_regime_for_account(selected_account)
     selected_regime = st.selectbox(
         "Налоговый режим",
         options=TAX_REGIME_OPTIONS,
@@ -1622,8 +1460,8 @@ def _render_taxes_tab(
         period_start=today_ts,
         period_end=future_period_end,
     )
-    closed_summary = _build_closed_positions_tax_summary(imported_reports.get("closed_positions", pd.DataFrame()), account_id=selected_account)
-    payment_years = _extract_available_tax_years(future_payments, date.today())
+    closed_summary = build_closed_positions_tax_summary(imported_reports.get("closed_positions", pd.DataFrame()), account_id=selected_account)
+    payment_years = extract_available_tax_years(future_payments, date.today())
     available_years = sorted({int(year) for year in payment_years if pd.notna(year)} | set(closed_summary.get("year", pd.Series(dtype="int64")).tolist()), reverse=True)
     if not available_years:
         available_years = [date.today().year]
@@ -1713,16 +1551,16 @@ def _render_taxes_tab(
             )
 
     with annual_tab:
-        default_input_frame = _build_tax_law_input_frame(
+        default_input_frame = build_tax_law_input_frame(
             future_payments,
             available_years,
             closed_positions=imported_reports.get("closed_positions", pd.DataFrame()),
             account_id=selected_account,
         )
-        default_input_frame = _apply_tax_regime_defaults(default_input_frame, selected_regime)
+        default_input_frame = apply_tax_regime_defaults(default_input_frame, selected_regime)
         state_key = f"bcs_tax_law_input_state::{selected_account}::{selected_regime}"
-        merged_input_frame = _merge_tax_law_input_frames(st.session_state.get(state_key, pd.DataFrame()), default_input_frame)
-        merged_input_frame = _apply_tax_regime_defaults(merged_input_frame, selected_regime)
+        merged_input_frame = merge_tax_law_input_frames(st.session_state.get(state_key, pd.DataFrame()), default_input_frame)
+        merged_input_frame = apply_tax_regime_defaults(merged_input_frame, selected_regime)
 
         if closed_summary.empty:
             st.warning(
@@ -1770,7 +1608,7 @@ def _render_taxes_tab(
                 "contribution_deduction_base_rub": st.column_config.NumberColumn("База вычета по взносам, RUB", format="%.2f"),
             },
         )
-        editor = _apply_tax_regime_defaults(pd.DataFrame(editor), selected_regime)
+        editor = apply_tax_regime_defaults(pd.DataFrame(editor), selected_regime)
         st.session_state[state_key] = editor.copy()
 
         deduction_refund_rate_pct = st.number_input(
@@ -1786,7 +1624,7 @@ def _render_taxes_tab(
             "По умолчанию используется 13%."
         )
 
-        annual_summary = _build_russian_tax_year_summary(editor, deduction_refund_rate_pct=deduction_refund_rate_pct)
+        annual_summary = build_russian_tax_year_summary(editor, deduction_refund_rate_pct=deduction_refund_rate_pct)
         if annual_summary.empty:
             st.info("Годовая налоговая сводка пока пуста.")
         else:
@@ -2222,343 +2060,6 @@ def _render_instrument_registry_tools(state: PortfolioPageState) -> None:
     )
 
 
-def _render_pdf_reports_tab(imported_reports: dict[str, pd.DataFrame]) -> None:
-    st.subheader("PDF отчёты BCS")
-    st.caption(
-        "Загрузите один или несколько PDF-отчетов BCS. Отчет импортируется один раз, сохраняется в локальном кеше "
-        "и автоматически подгружается при следующем запуске приложения."
-    )
-
-    uploader_col1, uploader_col2 = st.columns([2, 1])
-    uploaded_files = uploader_col1.file_uploader(
-        "Загрузить PDF-отчёты",
-        type=["pdf"],
-        accept_multiple_files=True,
-        key="bcs_pdf_report_uploader",
-    )
-    if not pdftotext_available():
-        st.warning("В системе не найден `pdftotext`, поэтому импорт PDF временно недоступен.")
-    import_clicked = uploader_col2.button(
-        "Импортировать PDF",
-        disabled=not uploaded_files or not pdftotext_available(),
-        key="bcs_pdf_report_import_button",
-    )
-
-    refreshed_imported_reports = imported_reports
-    if import_clicked and uploaded_files:
-        imported_count = 0
-        duplicate_count = 0
-        errors: list[str] = []
-        for uploaded_file in uploaded_files:
-            try:
-                result = import_bcs_report(uploaded_file.getvalue(), source_name=uploaded_file.name)
-            except BcsReportStoreError as err:
-                errors.append(f"{uploaded_file.name}: {err}")
-                continue
-            if result.get("duplicate"):
-                duplicate_count += 1
-            elif result.get("imported"):
-                imported_count += 1
-        load_imported_bcs_reports_cached.clear()
-        refreshed_imported_reports = load_imported_bcs_reports_cached()
-        if errors:
-            for message in errors:
-                st.error(message)
-            st.caption("Подробности по этапам импорта и парсинга сохранены в логах ниже.")
-        if imported_count or duplicate_count:
-            flash = f"PDF импорт: новых отчетов {imported_count}, дублей пропущено {duplicate_count}."
-            st.session_state["bcs_flash_message"] = flash
-            st.rerun()
-
-    metadata = refreshed_imported_reports.get("metadata", pd.DataFrame()).copy()
-    account_summary = refreshed_imported_reports.get("account_summary", pd.DataFrame()).copy()
-    open_positions = refreshed_imported_reports.get("open_positions", pd.DataFrame()).copy()
-    closed_positions = refreshed_imported_reports.get("closed_positions", pd.DataFrame()).copy()
-    warnings_df = refreshed_imported_reports.get("warnings", pd.DataFrame()).copy()
-    logs_df = refreshed_imported_reports.get("logs", pd.DataFrame()).copy()
-
-    _render_pdf_logs_block(logs_df)
-
-    if metadata.empty:
-        if logs_df.empty:
-            st.info("Импортированных PDF-отчетов пока нет.")
-        else:
-            st.warning("Импортированных PDF-отчетов пока нет, но в логах уже есть попытки импорта и ошибки.")
-        return
-
-    metric1, metric2, metric3, metric4, metric5 = st.columns(5)
-    metric1.metric("Импортировано отчетов", f"{len(metadata):,}")
-    metric2.metric("Счетов в кеше", f"{metadata.get('account_id', pd.Series(dtype='object')).dropna().astype(str).nunique():,}")
-    metric3.metric("Открытых позиций", f"{len(open_positions):,}")
-    metric4.metric("Закрытых сделок", f"{len(closed_positions):,}")
-    metric5.metric("Ошибок в логах", f"{int(logs_df.get('level', pd.Series(dtype='object')).astype(str).str.upper().eq('ERROR').sum()):,}")
-
-    account_options = sorted(metadata.get("account_id", pd.Series(dtype="object")).dropna().astype(str).unique().tolist())
-    selected_account = st.selectbox(
-        "Импортированный счёт",
-        options=account_options,
-        key="bcs_pdf_selected_account",
-    )
-
-    metadata_view = metadata[metadata.get("account_id", pd.Series(dtype="object")).astype(str).eq(selected_account)].copy()
-    account_summary_view = account_summary[account_summary.get("account_id", pd.Series(dtype="object")).astype(str).eq(selected_account)].copy()
-    open_view = open_positions[open_positions.get("account_id", pd.Series(dtype="object")).astype(str).eq(selected_account)].copy()
-    closed_view = closed_positions[closed_positions.get("account_id", pd.Series(dtype="object")).astype(str).eq(selected_account)].copy()
-    warnings_view = warnings_df[warnings_df.get("account_id", pd.Series(dtype="object")).astype(str).eq(selected_account)].copy()
-
-    summary_tab, open_tab, history_tab, warnings_tab, imports_tab, logs_tab = st.tabs(
-        ["Сводка", "Открытые позиции", "История", "Проблемы", "Импорты", "Логи"]
-    )
-
-    with summary_tab:
-        latest_summary = account_summary_view.copy()
-        if "assets_end" in latest_summary.columns:
-            latest_summary = latest_summary.sort_values("assets_end", ascending=False)
-        latest_row = latest_summary.iloc[0] if not latest_summary.empty else pd.Series(dtype="object")
-
-        summary_col1, summary_col2, summary_col3, summary_col4 = st.columns(4)
-        summary_col1.metric("Активы на конец периода", _fmt_num(pd.to_numeric(latest_row.get("assets_end"), errors="coerce")))
-        summary_col2.metric("Пополнения", _fmt_num(pd.to_numeric(latest_row.get("deposits"), errors="coerce")))
-        summary_col3.metric("Выплаты", _fmt_num(pd.to_numeric(latest_row.get("payouts"), errors="coerce")))
-        summary_col4.metric("Финрезультат", _fmt_num(pd.to_numeric(latest_row.get("financial_result"), errors="coerce")))
-
-        hist_col1, hist_col2, hist_col3, hist_col4 = st.columns(4)
-        realized_sum = pd.to_numeric(closed_view.get("total_result_report_currency"), errors="coerce").sum() if not closed_view.empty else 0.0
-        wins = pd.to_numeric(closed_view.get("total_result_report_currency"), errors="coerce") > 0 if not closed_view.empty else pd.Series(dtype="bool")
-        valid_trades = pd.to_numeric(closed_view.get("total_result_report_currency"), errors="coerce").notna() if not closed_view.empty else pd.Series(dtype="bool")
-        win_rate = float(wins[valid_trades].mean() * 100.0) if not closed_view.empty and valid_trades.any() else None
-        avg_holding_days = pd.to_numeric(closed_view.get("days_held"), errors="coerce").dropna().mean() if not closed_view.empty else None
-        hist_col1.metric("Закрытых сделок", f"{len(closed_view):,}")
-        hist_col2.metric("Реализованный итог", _fmt_num(realized_sum))
-        hist_col3.metric("Win rate", _fmt_percent(win_rate))
-        hist_col4.metric("Средний срок сделки", _fmt_days(avg_holding_days))
-
-        if not warnings_view.empty:
-            for message in warnings_view["message"].dropna().astype(str).unique().tolist():
-                st.warning(message)
-
-        if not closed_view.empty:
-            pnl_view = closed_view.copy()
-            pnl_view["total_result_report_currency"] = pd.to_numeric(pnl_view.get("total_result_report_currency"), errors="coerce")
-            top_history = pnl_view.sort_values("total_result_report_currency", ascending=False).head(10)[
-                [column for column in ["instrument_name", "ticker", "asset_type", "open_date", "close_date", "days_held", "total_result_report_currency", "result_pct"] if column in pnl_view.columns]
-            ]
-            top_history = top_history.rename(
-                columns={
-                    "instrument_name": "Бумага",
-                    "ticker": "Тикер",
-                    "asset_type": "Тип",
-                    "open_date": "Открыта",
-                    "close_date": "Закрыта",
-                    "days_held": "Дней в позиции",
-                    "total_result_report_currency": "Финрезультат",
-                    "result_pct": "Доходность, %",
-                }
-            )
-            st.dataframe(top_history, use_container_width=True, hide_index=True)
-
-    with open_tab:
-        if open_view.empty:
-            st.info("В импортированных отчетах нет открытых позиций по выбранному счету.")
-        else:
-            display = open_view[
-                [
-                    column
-                    for column in [
-                        "asset_type",
-                        "instrument_name",
-                        "ticker",
-                        "parsed_ticker",
-                        "ticker_resolution_status",
-                        "suggested_ticker",
-                        "suggested_name",
-                        "open_date",
-                        "quantity",
-                        "buy_price_per_unit",
-                        "current_price_per_unit",
-                        "current_value_total",
-                        "total_result_report_currency",
-                        "result_pct",
-                    ]
-                    if column in open_view.columns
-                ]
-            ].rename(
-                columns={
-                    "asset_type": "Тип",
-                    "instrument_name": "Бумага",
-                    "ticker": "Тикер",
-                    "parsed_ticker": "Тикер из PDF",
-                    "ticker_resolution_status": "Статус тикера",
-                    "suggested_ticker": "Вероятный тикер",
-                    "suggested_name": "Вероятная бумага",
-                    "open_date": "Открыта",
-                    "quantity": "Количество",
-                    "buy_price_per_unit": "Цена входа / шт",
-                    "current_price_per_unit": "Текущая цена / шт",
-                    "current_value_total": "Текущая стоимость",
-                    "total_result_report_currency": "Финрезультат",
-                    "result_pct": "Доходность, %",
-                }
-            )
-            st.dataframe(display, use_container_width=True, hide_index=True)
-
-    with history_tab:
-        if closed_view.empty:
-            st.info("Закрытых сделок в импортированных отчетах по выбранному счету нет.")
-        else:
-            display = closed_view[
-                [
-                    column
-                    for column in [
-                        "asset_type",
-                        "instrument_name",
-                        "ticker",
-                        "parsed_ticker",
-                        "ticker_resolution_status",
-                        "suggested_ticker",
-                        "suggested_name",
-                        "open_date",
-                        "close_date",
-                        "days_held",
-                        "quantity",
-                        "buy_price_per_unit",
-                        "sell_price_per_unit",
-                        "total_result_report_currency",
-                        "result_pct",
-                    ]
-                    if column in closed_view.columns
-                ]
-            ].rename(
-                columns={
-                    "asset_type": "Тип",
-                    "instrument_name": "Бумага",
-                    "ticker": "Тикер",
-                    "parsed_ticker": "Тикер из PDF",
-                    "ticker_resolution_status": "Статус тикера",
-                    "suggested_ticker": "Вероятный тикер",
-                    "suggested_name": "Вероятная бумага",
-                    "open_date": "Открыта",
-                    "close_date": "Закрыта",
-                    "days_held": "Дней в позиции",
-                    "quantity": "Количество",
-                    "buy_price_per_unit": "Цена покупки / шт",
-                    "sell_price_per_unit": "Цена продажи / шт",
-                    "total_result_report_currency": "Финрезультат",
-                    "result_pct": "Доходность, %",
-                }
-            )
-            st.dataframe(display, use_container_width=True, hide_index=True)
-
-    with warnings_tab:
-        if warnings_view.empty:
-            st.success("Критичных пропусков по выбранному счету не найдено.")
-        else:
-            st.dataframe(
-                warnings_view.rename(
-                    columns={
-                        "position_scope": "Секция",
-                        "asset_type": "Тип актива",
-                        "ticker": "Тикер",
-                        "parsed_ticker": "Тикер из PDF",
-                        "instrument_name": "Бумага",
-                        "suggested_ticker": "Вероятный тикер",
-                        "suggested_name": "Вероятная бумага",
-                        "ticker_resolution_status": "Статус тикера",
-                        "ticker_resolution_confidence": "Уверенность",
-                        "ticker_resolution_note": "Почему этот кандидат",
-                        "message": "Что проверить / дозагрузить",
-                    }
-                ),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-    with imports_tab:
-        imports_view = metadata_view[
-            [column for column in ["source_name", "period_start", "period_end", "open_positions_count", "closed_positions_count", "warnings_count", "has_open_positions_section", "has_closed_positions_section"] if column in metadata_view.columns]
-        ].rename(
-            columns={
-                "source_name": "Файл",
-                "period_start": "Период с",
-                "period_end": "Период по",
-                "open_positions_count": "Открытых позиций",
-                "closed_positions_count": "Закрытых сделок",
-                "warnings_count": "Warnings",
-                "has_open_positions_section": "Есть секция открытых",
-                "has_closed_positions_section": "Есть секция закрытых",
-            }
-        )
-        st.dataframe(imports_view, use_container_width=True, hide_index=True)
-
-    with logs_tab:
-        _render_pdf_logs_tab(logs_df=logs_df, selected_account=selected_account)
-
-
-def _render_pdf_logs_block(logs_df: pd.DataFrame) -> None:
-    prepared = _prepare_pdf_logs_frame(logs_df).head(30)
-    if prepared.empty:
-        return
-    error_count = int(logs_df.get("level", pd.Series(dtype="object")).astype(str).str.upper().eq("ERROR").sum())
-    warning_count = int(logs_df.get("level", pd.Series(dtype="object")).astype(str).str.upper().eq("WARNING").sum())
-    with st.expander(
-        f"Логи импорта PDF: ошибок {error_count}, warning {warning_count}, всего событий {len(logs_df)}",
-        expanded=error_count > 0,
-    ):
-        st.dataframe(prepared, use_container_width=True, hide_index=True)
-
-
-def _render_pdf_logs_tab(*, logs_df: pd.DataFrame, selected_account: str) -> None:
-    prepared = _prepare_pdf_logs_frame(logs_df)
-    if prepared.empty:
-        st.info("Логи импорта по PDF пока не накоплены.")
-        return
-
-    file_options = ["Все файлы"] + sorted(prepared.get("Файл", pd.Series(dtype="object")).dropna().astype(str).unique().tolist())
-    selected_file = st.selectbox("Файл", options=file_options, key="bcs_pdf_log_file")
-
-    filtered = prepared.copy()
-    if selected_account:
-        account_series = filtered.get("Счет", pd.Series(index=filtered.index, dtype="object"))
-        filtered = filtered[account_series.astype(str).eq(selected_account) | account_series.isna()].copy()
-    if selected_file != "Все файлы":
-        filtered = filtered[filtered.get("Файл", pd.Series(index=filtered.index, dtype="object")).astype(str).eq(selected_file)].copy()
-
-    if filtered.empty:
-        st.info("По выбранным фильтрам логов нет.")
-        return
-
-    metric_col1, metric_col2, metric_col3 = st.columns(3)
-    level_series = filtered.get("Уровень", pd.Series(dtype="object")).astype(str).str.upper()
-    metric_col1.metric("Событий", f"{len(filtered):,}")
-    metric_col2.metric("Ошибок", f"{int(level_series.eq('ERROR').sum()):,}")
-    metric_col3.metric("Warning", f"{int(level_series.eq('WARNING').sum()):,}")
-    st.dataframe(filtered, use_container_width=True, hide_index=True)
-
-
-def _prepare_pdf_logs_frame(logs_df: pd.DataFrame) -> pd.DataFrame:
-    if logs_df is None or logs_df.empty:
-        return pd.DataFrame(columns=["Время UTC", "Уровень", "Этап", "Файл", "Счет", "Сообщение", "Детали"])
-
-    data = logs_df.copy()
-    for column in ["created_at_utc", "level", "stage", "source_name", "account_id", "message", "details"]:
-        if column not in data.columns:
-            data[column] = pd.NA
-    data["created_at_utc"] = pd.to_datetime(data["created_at_utc"], errors="coerce", utc=True)
-    data = data.sort_values("created_at_utc", ascending=False, na_position="last")
-    view = data.rename(
-        columns={
-            "created_at_utc": "Время UTC",
-            "level": "Уровень",
-            "stage": "Этап",
-            "source_name": "Файл",
-            "account_id": "Счет",
-            "message": "Сообщение",
-            "details": "Детали",
-        }
-    )
-    return view[[column for column in ["Время UTC", "Уровень", "Этап", "Файл", "Счет", "Сообщение", "Детали"] if column in view.columns]].copy()
-
-
 def _render_add_bcs_profile_form() -> None:
     with st.form("bcs_add_profile_form", clear_on_submit=False):
         profile_name = st.text_input(
@@ -2657,40 +2158,6 @@ def _prepare_share_universe(df: pd.DataFrame) -> pd.DataFrame:
     data["instrumentType"] = "STOCK"
     data["currency"] = data.get("CURRENCYID", pd.Series(index=data.index, dtype="object")).apply(_currency_label)
     data["SECTOR_NAME"] = pd.NA
-    return data
-
-
-def _prepare_portfolio_positions(df: pd.DataFrame) -> pd.DataFrame:
-    data = df.copy()
-    data["SECID"] = data["SECID"].astype(str)
-    numeric_columns = [
-        "quantity",
-        "currentValueRub",
-        "balanceValueRub",
-        "unrealizedPL",
-        "unrealizedPercentPL",
-        "currentPrice",
-        "faceValue",
-    ]
-    for column in numeric_columns:
-        if column in data.columns:
-            data[column] = pd.to_numeric(data[column], errors="coerce")
-
-    data["bcs_price_pct_nominal"] = np.where(
-        data["faceValue"].fillna(0) > 0,
-        data["currentPrice"] / data["faceValue"] * 100.0,
-        np.nan,
-    )
-    return data
-
-
-def _prepare_other_portfolio(df: pd.DataFrame) -> pd.DataFrame:
-    if df.empty:
-        return df.copy()
-    data = df.copy()
-    data["portfolio_bucket"] = data["instrumentType"].fillna("n/a")
-    data["currency"] = data.get("currency", pd.Series(index=data.index, dtype="object")).apply(_currency_label)
-    data["POSITION_NAME"] = data.apply(_position_name_from_row, axis=1)
     return data
 
 
@@ -2924,7 +2391,7 @@ def _build_bond_preload_status(
         rows.append(
             {
                 "SECID": secid,
-                "POSITION_NAME": _position_name_from_row(row),
+                "POSITION_NAME": position_name_from_row(row),
                 "bondization_status": bondization_status.get(secid, "n/a"),
                 "smartlab_detail_status": smartlab_detail_status.get(secid, "not_needed"),
                 "display_ready": bool(display_ready),
@@ -3046,105 +2513,6 @@ def _preload_bond_portfolio_data(
     return enriched_portfolio, enriched_universe, bondization_payloads, status_df, warnings_df
 
 
-def _attach_universe_to_positions(positions: pd.DataFrame, universe: pd.DataFrame) -> pd.DataFrame:
-    if positions.empty:
-        return positions.copy()
-    if universe.empty:
-        return positions.copy()
-
-    pos = positions.copy()
-    pos["board"] = pos.get("board", pd.Series(index=pos.index, dtype="string")).fillna("").astype(str)
-
-    market = universe.copy()
-    market["BOARDID"] = market.get("BOARDID", pd.Series(index=market.index, dtype="string")).fillna("").astype(str)
-    market["turnover_rub"] = pd.to_numeric(market.get("turnover_rub"), errors="coerce").fillna(-1.0)
-
-    preferred = market.merge(
-        pos[["SECID", "board"]].drop_duplicates(),
-        left_on=["SECID", "BOARDID"],
-        right_on=["SECID", "board"],
-        how="left",
-    )
-    preferred["board_match"] = preferred["board"].notna().astype(int)
-    preferred = preferred.sort_values(["SECID", "board_match", "turnover_rub"], ascending=[True, False, False])
-    best = preferred.drop_duplicates(subset=["SECID"], keep="first").drop(columns=["board"], errors="ignore")
-    return pos.merge(best, on="SECID", how="left", suffixes=("", "_ISS"))
-
-
-def _enrich_stock_portfolio(df: pd.DataFrame, stock_meta: pd.DataFrame | None = None) -> pd.DataFrame:
-    if df.empty:
-        return df.copy()
-
-    data = df.copy()
-    if stock_meta is not None and not stock_meta.empty:
-        meta = stock_meta.copy()
-        meta["SECID"] = meta["SECID"].astype(str)
-        meta = meta.rename(
-            columns={
-                "businessSector": "BCS_BUSINESS_SECTOR",
-                "businessSectorId": "BCS_BUSINESS_SECTOR_ID",
-                "issuerName": "BCS_ISSUER_NAME",
-                "dividendYield": "BCS_DIVIDEND_YIELD",
-                "mktcap": "BCS_MKTCAP",
-            }
-        )
-        data = data.merge(meta, on="SECID", how="left")
-
-    data["instrumentType"] = _first_not_null(data, ["instrumentType", "instrumentType_x", "instrumentType_y", "instrumentType_ISS"]).fillna("STOCK")
-    data["SECTOR_NAME"] = data.get("SECTOR_NAME", pd.Series(index=data.index, dtype="object"))
-    data["SECTOR_SOURCE"] = pd.Series(pd.NA, index=data.index, dtype="object")
-    if "BCS_BUSINESS_SECTOR" in data.columns:
-        bcs_sector = data["BCS_BUSINESS_SECTOR"].fillna("").astype(str).str.strip()
-        bcs_mask = bcs_sector.ne("")
-        data.loc[bcs_mask, "SECTOR_NAME"] = bcs_sector[bcs_mask]
-        data.loc[bcs_mask, "SECTOR_SOURCE"] = "BCS"
-
-    for secid in data["SECID"].dropna().astype(str).unique().tolist():
-        current_sector = data.loc[data["SECID"].eq(secid), "SECTOR_NAME"].dropna().astype(str).str.strip()
-        if not current_sector.empty and any(value and value.lower() != "n/a" for value in current_sector):
-            continue
-        try:
-            indices = load_security_indices(secid)
-        except IssApiError:
-            indices = pd.DataFrame()
-        sector = _infer_sector_from_indices(indices)
-        if sector and sector != "n/a":
-            data.loc[data["SECID"].eq(secid), "SECTOR_NAME"] = sector
-            data.loc[data["SECID"].eq(secid), "SECTOR_SOURCE"] = "MOEX indices"
-
-    data["portfolio_bucket"] = data["SECTOR_NAME"].fillna("Акции / без сектора")
-    return data
-
-
-def _finalize_portfolio(df: pd.DataFrame, total_portfolio_value: float) -> pd.DataFrame:
-    data = df.copy()
-    data["currency"] = data.get("currency", pd.Series(index=data.index, dtype="object")).apply(_currency_label)
-    if "SMARTLAB_SECTION" in data.columns:
-        data["SMARTLAB_SECTION"] = data["SMARTLAB_SECTION"].apply(_smartlab_section_label)
-    else:
-        data["SMARTLAB_SECTION"] = pd.NA
-
-    if "portfolio_bucket" not in data.columns:
-        data["portfolio_bucket"] = pd.NA
-    bond_bucket = _bond_instrument_mask(data)
-    data.loc[bond_bucket, "portfolio_bucket"] = data.loc[bond_bucket, "SMARTLAB_SECTION"].fillna("Bond / n/a")
-    data["portfolio_bucket"] = data["portfolio_bucket"].fillna(data["instrumentType"].fillna("n/a"))
-    data["portfolio_weight_pct"] = data["currentValueRub"] / max(total_portfolio_value, 1.0) * 100.0
-    data["POSITION_NAME"] = data.apply(_position_name_from_row, axis=1)
-    return data
-
-
-def _position_name_from_row(row: pd.Series) -> str:
-    for key in ("SHORTNAME_SIGNAL", "SHORTNAME", "displayName", "SECNAME", "SECID"):
-        value = row.get(key)
-        if value is None or pd.isna(value):
-            continue
-        text = str(value).strip()
-        if text and text.lower() != "nan":
-            return text
-    return "n/a"
-
-
 def _add_signal_annotation_columns(df: pd.DataFrame) -> pd.DataFrame:
     data = df.copy()
     valuation_signal = data.get("valuation_signal", pd.Series(index=data.index, dtype="string")).fillna("").astype(str)
@@ -3169,17 +2537,6 @@ def _add_signal_annotation_columns(df: pd.DataFrame) -> pd.DataFrame:
     return data
 
 
-def _build_cash_summary(cash: pd.DataFrame) -> pd.DataFrame:
-    if cash.empty:
-        return pd.DataFrame()
-    frame = cash.copy()
-    frame["currency"] = frame["currency"].apply(_currency_label)
-    frame["quantity"] = pd.to_numeric(frame["quantity"], errors="coerce")
-    frame["currentValueRub"] = pd.to_numeric(frame["currentValueRub"], errors="coerce")
-    summary = frame.groupby("currency", as_index=False)[["quantity", "currentValueRub"]].sum()
-    return summary.sort_values("currentValueRub", ascending=False)
-
-
 def _numeric_sum(values: Any) -> float:
     numeric = pd.to_numeric(values, errors="coerce")
     if isinstance(numeric, pd.Series):
@@ -3187,31 +2544,6 @@ def _numeric_sum(values: Any) -> float:
     if pd.isna(numeric):
         return 0.0
     return float(numeric)
-
-
-def _instrument_type_series(df: pd.DataFrame) -> pd.Series:
-    return df.get("instrumentType", pd.Series(index=df.index, dtype="object")).fillna("").astype(str).str.upper()
-
-
-def _bond_instrument_mask(df: pd.DataFrame) -> pd.Series:
-    return _instrument_type_series(df).isin(BOND_LIKE_INSTRUMENT_TYPES)
-
-
-def _stock_instrument_mask(df: pd.DataFrame) -> pd.Series:
-    return _instrument_type_series(df).eq("STOCK")
-
-
-def _slice_by_instrument(df: pd.DataFrame, instrument_type: str) -> pd.DataFrame:
-    if df.empty or "instrumentType" not in df.columns:
-        return pd.DataFrame(columns=df.columns)
-    kind = str(instrument_type or "").strip().upper()
-    if kind == "BONDS":
-        mask = _bond_instrument_mask(df)
-    elif kind == "STOCK":
-        mask = _stock_instrument_mask(df)
-    else:
-        mask = _instrument_type_series(df).eq(kind)
-    return df.loc[mask].copy()
 
 
 def _section_or_placeholder(
@@ -3274,7 +2606,7 @@ def _build_agent_export(
     generated_at = pd.Timestamp.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
     account_ref = ", ".join(str(value) for value in accounts if str(value).strip())
     sections: list[pd.DataFrame] = []
-    bond_portfolio = _slice_by_instrument(portfolio, "BONDS")
+    bond_portfolio = slice_by_instrument(portfolio, "BONDS")
 
     summary_rows = [
         {"metric": "export_version", "value": "portfolio-agent-v1", "unit": ""},
@@ -3288,7 +2620,7 @@ def _build_agent_export(
         },
         {
             "metric": "stock_positions_count",
-            "value": int(len(_slice_by_instrument(portfolio, "STOCK"))),
+            "value": int(len(slice_by_instrument(portfolio, "STOCK"))),
             "unit": "count",
         },
         {"metric": "portfolio_value_rub", "value": _numeric_sum(portfolio.get("currentValueRub")) + _numeric_sum(cash_summary.get("currentValueRub")), "unit": "RUB"},
@@ -3657,7 +2989,7 @@ def _build_offer_decision_row(
 
     return {
         "Тикер": secid,
-        "Название": _position_name_from_row(row),
+        "Название": position_name_from_row(row),
         "Тип оферты": str(row.get("offer_kind") or "Оферта"),
         "Дата оферты": offer_date.normalize(),
         "Дней до оферты": max(int((offer_date.normalize() - valuation_date.normalize()).days), 0),
@@ -3889,7 +3221,7 @@ def _build_upcoming_payments(
             continue
 
         item["SECID"] = str(row.get("SECID", "")).strip()
-        item["POSITION_NAME"] = _position_name_from_row(row)
+        item["POSITION_NAME"] = position_name_from_row(row)
         item["instrumentType"] = "BONDS"
         item["quantity"] = quantity
         item["per_unit_cashflow"] = pd.to_numeric(item["per_unit_cashflow"], errors="coerce")
@@ -3913,7 +3245,7 @@ def _build_upcoming_payments(
         if item.empty:
             continue
         item["SECID"] = str(row.get("SECID", "")).strip()
-        item["POSITION_NAME"] = _position_name_from_row(row)
+        item["POSITION_NAME"] = position_name_from_row(row)
         item["instrumentType"] = "STOCK"
         item["quantity"] = quantity
         item["per_unit_cashflow"] = pd.to_numeric(item["per_unit_cashflow"], errors="coerce")
@@ -4010,231 +3342,10 @@ def _build_payment_calendar(payments: pd.DataFrame) -> pd.DataFrame:
     return grouped
 
 
-def _build_account_performance_history(
-    imported_reports: dict[str, pd.DataFrame],
-    *,
-    selected_accounts: list[str] | None = None,
-) -> pd.DataFrame:
-    metadata = imported_reports.get("metadata", pd.DataFrame()).copy()
-    account_summary = imported_reports.get("account_summary", pd.DataFrame()).copy()
-    if metadata.empty or account_summary.empty:
-        return pd.DataFrame(
-            columns=[
-                "account_id",
-                "source_name",
-                "period_start",
-                "period_end",
-                "assets_start",
-                "assets_end",
-                "deposits",
-                "withdrawals",
-                "payouts",
-                "fees",
-                "financial_result_rub",
-                "financial_result_pct_effective",
-                "net_funding_rub",
-            ]
-        )
-
-    history = account_summary.merge(
-        metadata[
-            [
-                column
-                for column in [
-                    "source_name",
-                    "account_id",
-                    "period_start",
-                    "period_end",
-                    "warnings_count",
-                ]
-                if column in metadata.columns
-            ]
-        ],
-        on=["source_name", "account_id"],
-        how="left",
-    )
-    if selected_accounts:
-        allowed = {str(value) for value in selected_accounts if str(value).strip()}
-        history = history[history.get("account_id", pd.Series(index=history.index, dtype="object")).astype(str).isin(allowed)].copy()
-    if history.empty:
-        return pd.DataFrame(
-            columns=[
-                "account_id",
-                "source_name",
-                "period_start",
-                "period_end",
-                "assets_start",
-                "assets_end",
-                "deposits",
-                "withdrawals",
-                "payouts",
-                "fees",
-                "financial_result_rub",
-                "financial_result_pct_effective",
-                "net_funding_rub",
-            ]
-        )
-
-    history["period_start"] = pd.to_datetime(history.get("period_start"), errors="coerce")
-    history["period_end"] = pd.to_datetime(history.get("period_end"), errors="coerce")
-    for column in [
-        "assets_start",
-        "assets_end",
-        "deposits",
-        "withdrawals",
-        "payouts",
-        "fees",
-        "financial_result",
-        "financial_result_pct",
-    ]:
-        if column in history.columns:
-            history[column] = pd.to_numeric(history[column], errors="coerce")
-
-    history["net_funding_rub"] = (
-        pd.to_numeric(history.get("deposits"), errors="coerce").fillna(0.0)
-        - pd.to_numeric(history.get("withdrawals"), errors="coerce").fillna(0.0)
-    )
-    history["financial_result_rub"] = pd.to_numeric(history.get("financial_result"), errors="coerce")
-    pct_from_pdf = pd.to_numeric(history.get("financial_result_pct"), errors="coerce")
-    pct_fallback = np.where(
-        history["net_funding_rub"].abs() > 0.0,
-        history["financial_result_rub"] / history["net_funding_rub"] * 100.0,
-        np.nan,
-    )
-    history["financial_result_pct_effective"] = pd.Series(pct_from_pdf, index=history.index).fillna(pd.Series(pct_fallback, index=history.index))
-    history = history.drop_duplicates(subset=["account_id", "period_end", "source_name"], keep="last")
-    history = history.sort_values(["account_id", "period_end", "source_name"], ascending=[True, True, True], na_position="last")
-    return history.reset_index(drop=True)
-
-
-def _build_live_account_value_summary(portfolio_raw: pd.DataFrame) -> pd.DataFrame:
-    if portfolio_raw.empty or "account" not in portfolio_raw.columns:
-        return pd.DataFrame(columns=["account_id", "current_live_value_rub", "live_positions_count", "live_cash_rows"])
-
-    data = portfolio_raw.copy()
-    data["account_id"] = data.get("account", pd.Series(index=data.index, dtype="object")).astype(str)
-    data["type"] = data.get("type", pd.Series(index=data.index, dtype="object")).astype(str)
-    data["currentValueRub"] = pd.to_numeric(data.get("currentValueRub"), errors="coerce").fillna(0.0)
-    grouped = (
-        data.groupby("account_id", as_index=False)
-        .agg(
-            current_live_value_rub=("currentValueRub", "sum"),
-            live_positions_count=("type", lambda values: int(pd.Series(values).astype(str).eq("depoLimit").sum())),
-            live_cash_rows=("type", lambda values: int(pd.Series(values).astype(str).eq("moneyLimit").sum())),
-        )
-        .sort_values("account_id")
-        .reset_index(drop=True)
-    )
-    return grouped
-
-
 def _filter_account_portfolio(df: pd.DataFrame, account_id: str) -> pd.DataFrame:
     if df.empty or "account" not in df.columns:
         return df.copy()
     return df[df["account"].astype(str).eq(str(account_id))].copy()
-
-
-def _infer_tax_regime_for_account(account_id: str) -> tuple[str, str]:
-    account_text = str(account_id or "").strip()
-    normalized = account_text.lower()
-    if "иис" not in normalized:
-        return TAX_REGIME_ORDINARY, "Система не видит маркер ИИС в номере счета и по умолчанию считает его обычным брокерским счетом."
-
-    year_match = re.search(r"/(\d{2})", normalized)
-    if year_match:
-        opened_year = 2000 + int(year_match.group(1))
-        if opened_year >= 2024:
-            note = (
-                f"В номере счета найден маркер ИИС и год `{opened_year}`. По умолчанию выбран режим ИИС с `01.01.2024` по ст. 219.2 НК РФ."
-            )
-            if opened_year == 2024:
-                note += " Для ИИС, открытых в 2024 году, у ФНС был special case выбора legacy-режима по заявлению до `30.04.2025`."
-            return TAX_REGIME_IIS_NEW, note
-        return TAX_REGIME_IIS_OLD, (
-            f"В номере счета найден маркер ИИС и год `{opened_year}`. По умолчанию выбран legacy-режим ИИС до `01.01.2024` по ст. 219.1 НК РФ."
-        )
-
-    return TAX_REGIME_IIS_OLD, (
-        "Система видит маркер ИИС, но не смогла надежно извлечь год открытия из номера счета; "
-        "по умолчанию выбран legacy-режим ИИС до `01.01.2024`."
-    )
-
-
-def _build_closed_positions_tax_summary(closed_positions: pd.DataFrame, *, account_id: str) -> pd.DataFrame:
-    columns = ["year", "closed_positions_count", "securities_fin_result_rub"]
-    if closed_positions.empty:
-        return pd.DataFrame(columns=columns)
-
-    data = closed_positions.copy()
-    if "account_id" in data.columns:
-        data = data[data["account_id"].astype(str).eq(str(account_id))].copy()
-    if data.empty:
-        return pd.DataFrame(columns=columns)
-
-    data["close_date"] = pd.to_datetime(data.get("close_date"), errors="coerce")
-    data = data.dropna(subset=["close_date"])
-    if data.empty:
-        return pd.DataFrame(columns=columns)
-
-    if "currency" in data.columns:
-        data = data[data["currency"].fillna("").astype(str).str.upper().eq("RUB")].copy()
-    if data.empty:
-        return pd.DataFrame(columns=columns)
-
-    data["year"] = data["close_date"].dt.year.astype(int)
-    data["total_result_report_currency"] = pd.to_numeric(data.get("total_result_report_currency"), errors="coerce").fillna(0.0)
-    grouped = (
-        data.groupby("year", as_index=False)
-        .agg(
-            closed_positions_count=("year", "size"),
-            securities_fin_result_rub=("total_result_report_currency", "sum"),
-        )
-        .sort_values("year", ascending=False)
-        .reset_index(drop=True)
-    )
-    return grouped[columns]
-
-
-def _apply_tax_regime_defaults(frame: pd.DataFrame, regime: str) -> pd.DataFrame:
-    data = frame.copy()
-    if data.empty:
-        return data
-    if regime == TAX_REGIME_ORDINARY and "contribution_deduction_base_rub" in data.columns:
-        data["contribution_deduction_base_rub"] = 0.0
-    return data
-
-
-def _resolve_tax_period_defaults(mode: str, today: date) -> tuple[date, date]:
-    if str(mode).isdigit():
-        year = int(str(mode))
-        return date(year, 1, 1), date(year, 12, 31)
-    if mode == "Календарный год":
-        return date(today.year, 1, 1), date(today.year, 12, 31)
-    if mode == "Последние 12 месяцев":
-        return today - timedelta(days=365), today
-    if mode == "Кастом":
-        return date(today.year, 1, 1), today
-    return date(today.year, 1, 1), today
-
-
-def _extract_available_tax_years(payments: pd.DataFrame, today: date) -> list[int]:
-    years: list[int] = []
-    if not payments.empty and "event_date" in payments.columns:
-        event_dates = pd.to_datetime(payments["event_date"], errors="coerce")
-        years = sorted({int(value.year) for value in event_dates.dropna()}, reverse=True)
-    if today.year not in years:
-        years.insert(0, today.year)
-    return years
-
-
-def _filter_tax_payments_by_period(payments: pd.DataFrame, *, period_start: pd.Timestamp, period_end: pd.Timestamp) -> pd.DataFrame:
-    if payments.empty:
-        return payments.copy()
-    data = payments.copy()
-    data["event_date"] = pd.to_datetime(data["event_date"], errors="coerce").dt.normalize()
-    data = data.dropna(subset=["event_date"])
-    data = data[(data["event_date"] >= period_start) & (data["event_date"] <= period_end)]
-    return data.sort_values(["event_date", "instrumentType", "SECID", "event_type"]).reset_index(drop=True)
 
 
 def _build_tax_period_payments(
@@ -4281,7 +3392,7 @@ def _build_tax_period_payments(
         if item.empty:
             continue
         item["SECID"] = str(row.get("SECID", "")).strip()
-        item["POSITION_NAME"] = _position_name_from_row(row)
+        item["POSITION_NAME"] = position_name_from_row(row)
         item["instrumentType"] = "BONDS"
         item["quantity"] = quantity
         item["per_unit_cashflow"] = pd.to_numeric(item["per_unit_cashflow"], errors="coerce")
@@ -4324,7 +3435,7 @@ def _build_tax_period_payments(
         if item.empty:
             continue
         item["SECID"] = str(row.get("SECID", "")).strip()
-        item["POSITION_NAME"] = _position_name_from_row(row)
+        item["POSITION_NAME"] = position_name_from_row(row)
         item["instrumentType"] = "STOCK"
         item["quantity"] = quantity
         item["per_unit_cashflow"] = pd.to_numeric(item["per_unit_cashflow"], errors="coerce")
@@ -4488,270 +3599,6 @@ def _build_tax_year_summary(payments: pd.DataFrame, *, tax_rate_pct: float) -> p
     years["Оценка налога, RUB"] = years["Купоны + дивиденды, RUB"] * max(float(tax_rate_pct), 0.0) / 100.0
     years = years.rename(columns={"year": "Год"})
     return years
-
-
-def _build_tax_law_input_frame(
-    payments: pd.DataFrame,
-    available_years: list[int],
-    *,
-    closed_positions: pd.DataFrame | None = None,
-    account_id: str | None = None,
-) -> pd.DataFrame:
-    base_columns = [
-        "year",
-        "auto_dividends_rub",
-        "auto_bond_coupons_rub",
-        "auto_bond_principal_rub",
-        "dividend_adjustment_rub",
-        "coupon_adjustment_rub",
-        "securities_fin_result_rub",
-        "securities_base_reductions_rub",
-        "loss_carryforward_used_rub",
-        "withheld_dividend_tax_rub",
-        "withheld_coupon_tax_rub",
-        "withheld_securities_tax_rub",
-        "contribution_deduction_base_rub",
-    ]
-
-    current_year = date.today().year
-    rolling_years = set(range(current_year, current_year - 10, -1))
-    years = sorted({int(value) for value in available_years if pd.notna(value)} | rolling_years, reverse=True)
-    if not years:
-        years = [current_year]
-
-    closed_source = closed_positions if isinstance(closed_positions, pd.DataFrame) else pd.DataFrame()
-    closed_summary = _build_closed_positions_tax_summary(closed_source, account_id=str(account_id or ""))
-    securities_results = (
-        closed_summary.set_index("year")["securities_fin_result_rub"] if not closed_summary.empty else pd.Series(dtype="float64")
-    )
-
-    if payments.empty or "event_date" not in payments.columns:
-        rows = [{column: 0.0 for column in base_columns if column != "year"} | {"year": year} for year in years]
-        for row in rows:
-            row["securities_fin_result_rub"] = float(securities_results.get(int(row["year"]), 0.0))
-        return pd.DataFrame(rows, columns=base_columns)
-
-    data = payments.copy()
-    data["event_date"] = pd.to_datetime(data["event_date"], errors="coerce")
-    data = data.dropna(subset=["event_date"])
-    if data.empty:
-        rows = [{column: 0.0 for column in base_columns if column != "year"} | {"year": year} for year in years]
-        for row in rows:
-            row["securities_fin_result_rub"] = float(securities_results.get(int(row["year"]), 0.0))
-        return pd.DataFrame(rows, columns=base_columns)
-
-    data["year"] = data["event_date"].dt.year.astype(int)
-    data["cashflow_rub"] = pd.to_numeric(data.get("cashflow_rub"), errors="coerce").fillna(0.0)
-    data["event_type"] = data.get("event_type", pd.Series(index=data.index, dtype="object")).fillna("").astype(str)
-    data["tax_category"] = data.get("tax_category", pd.Series(index=data.index, dtype="object")).fillna("").astype(str)
-
-    dividends = data[data["event_type"].eq("Дивиденд (реестр)")].groupby("year")["cashflow_rub"].sum()
-    coupons = data[data["event_type"].eq("Купон")].groupby("year")["cashflow_rub"].sum()
-    principal = data[data["tax_category"].eq("Возврат тела")].groupby("year")["cashflow_rub"].sum()
-
-    rows: list[dict[str, float | int]] = []
-    for year in years:
-        rows.append(
-            {
-                "year": int(year),
-                "auto_dividends_rub": float(dividends.get(year, 0.0)),
-                "auto_bond_coupons_rub": float(coupons.get(year, 0.0)),
-                "auto_bond_principal_rub": float(principal.get(year, 0.0)),
-                "dividend_adjustment_rub": 0.0,
-                "coupon_adjustment_rub": 0.0,
-                "securities_fin_result_rub": float(securities_results.get(year, 0.0)),
-                "securities_base_reductions_rub": 0.0,
-                "loss_carryforward_used_rub": 0.0,
-                "withheld_dividend_tax_rub": 0.0,
-                "withheld_coupon_tax_rub": 0.0,
-                "withheld_securities_tax_rub": 0.0,
-                "contribution_deduction_base_rub": 0.0,
-            }
-        )
-    return pd.DataFrame(rows, columns=base_columns)
-
-
-def _merge_tax_law_input_frames(state_df: pd.DataFrame, default_df: pd.DataFrame) -> pd.DataFrame:
-    if default_df.empty:
-        return default_df.copy()
-
-    state = state_df.copy()
-    aliases = {
-        "iis_contribution_base_rub": "contribution_deduction_base_rub",
-        "withheld_other_tax_rub": "withheld_securities_tax_rub",
-    }
-    for source, target in aliases.items():
-        if source in state.columns and target not in state.columns:
-            state[target] = state[source]
-
-    editable_columns = [
-        "dividend_adjustment_rub",
-        "coupon_adjustment_rub",
-        "securities_fin_result_rub",
-        "securities_base_reductions_rub",
-        "loss_carryforward_used_rub",
-        "withheld_dividend_tax_rub",
-        "withheld_coupon_tax_rub",
-        "withheld_securities_tax_rub",
-        "contribution_deduction_base_rub",
-    ]
-    auto_columns = [
-        "auto_dividends_rub",
-        "auto_bond_coupons_rub",
-        "auto_bond_principal_rub",
-    ]
-
-    default = default_df.copy()
-    default["year"] = pd.to_numeric(default.get("year"), errors="coerce")
-    default = default.dropna(subset=["year"])
-    default["year"] = default["year"].astype(int)
-
-    state["year"] = pd.to_numeric(state.get("year"), errors="coerce")
-    state = state.dropna(subset=["year"])
-    if state.empty:
-        return default.sort_values("year", ascending=False).reset_index(drop=True)
-    state["year"] = state["year"].astype(int)
-
-    years = sorted(set(default["year"].tolist()) | set(state["year"].tolist()), reverse=True)
-    merged = pd.DataFrame({"year": years})
-    merged = merged.merge(default, on="year", how="left")
-
-    for column in auto_columns + editable_columns:
-        if column not in merged.columns:
-            merged[column] = 0.0
-        merged[column] = pd.to_numeric(merged[column], errors="coerce").fillna(0.0)
-
-    state = state.drop_duplicates(subset=["year"], keep="last").set_index("year")
-    for column in editable_columns:
-        if column not in state.columns:
-            continue
-        state_values = pd.to_numeric(state[column], errors="coerce")
-        merged.loc[merged["year"].isin(state_values.index), column] = merged.loc[merged["year"].isin(state_values.index), "year"].map(state_values).fillna(
-            merged.loc[merged["year"].isin(state_values.index), column]
-        )
-
-    return merged.sort_values("year", ascending=False).reset_index(drop=True)
-
-
-def _calc_russian_invest_tax(year: int, base_rub: float) -> float:
-    taxable = max(float(base_rub), 0.0)
-    if taxable <= 0:
-        return 0.0
-    if int(year) <= 2020:
-        return taxable * 0.13
-
-    threshold = 5_000_000.0 if int(year) <= 2024 else 2_400_000.0
-    low_part = min(taxable, threshold)
-    high_part = max(taxable - threshold, 0.0)
-    return low_part * 0.13 + high_part * 0.15
-
-
-def _build_russian_tax_year_summary(input_frame: pd.DataFrame, *, deduction_refund_rate_pct: float) -> pd.DataFrame:
-    if input_frame.empty:
-        return pd.DataFrame(
-            columns=[
-                "Год",
-                "Дивиденды, RUB",
-                "Купоны, RUB",
-                "Погашения/аморт., RUB",
-                "Финрезультат ОРЦБ, RUB",
-                "Убыток ОРЦБ к переносу, RUB",
-                "База дивидендов, RUB",
-                "База купонов, RUB",
-                "База ОРЦБ, RUB",
-                "Налог дивиденды, RUB",
-                "Налог купоны, RUB",
-                "Налог ОРЦБ, RUB",
-                "Удержано всего, RUB",
-                "К доплате после удержаний, RUB",
-                "Потенц. вычет по взносам, RUB",
-                "Итоговое сальдо, RUB",
-            ]
-        )
-
-    data = input_frame.copy()
-    numeric_columns = [column for column in data.columns if column != "year"]
-    data["year"] = pd.to_numeric(data.get("year"), errors="coerce")
-    data = data.dropna(subset=["year"])
-    if data.empty:
-        return pd.DataFrame()
-    data["year"] = data["year"].astype(int)
-    for column in numeric_columns:
-        data[column] = pd.to_numeric(data.get(column), errors="coerce").fillna(0.0)
-
-    rows: list[dict[str, Any]] = []
-    deduction_rate = max(float(deduction_refund_rate_pct), 0.0) / 100.0
-
-    for row in data.sort_values("year", ascending=False).itertuples(index=False):
-        dividend_income_rub = max(float(row.auto_dividends_rub) + float(row.dividend_adjustment_rub), 0.0)
-        coupon_income_rub = max(float(row.auto_bond_coupons_rub) + float(row.coupon_adjustment_rub), 0.0)
-        principal_cashflow_rub = max(float(row.auto_bond_principal_rub), 0.0)
-
-        securities_fin_result_rub = float(row.securities_fin_result_rub)
-        securities_profit_rub = max(0.0, securities_fin_result_rub)
-        securities_loss_rub = max(0.0, -securities_fin_result_rub)
-        securities_reductions_rub = max(float(row.securities_base_reductions_rub), 0.0)
-        loss_carryforward_used_rub = max(float(row.loss_carryforward_used_rub), 0.0)
-        securities_tax_base_rub = max(securities_profit_rub - securities_reductions_rub - loss_carryforward_used_rub, 0.0)
-
-        dividend_tax_rub = _calc_russian_invest_tax(int(row.year), dividend_income_rub)
-
-        if int(row.year) >= 2024:
-            non_dividend_base_rub = coupon_income_rub + securities_tax_base_rub
-            non_dividend_tax_rub = _calc_russian_invest_tax(int(row.year), non_dividend_base_rub)
-            if non_dividend_base_rub > 0:
-                coupon_tax_rub = non_dividend_tax_rub * (coupon_income_rub / non_dividend_base_rub)
-                securities_tax_rub = non_dividend_tax_rub * (securities_tax_base_rub / non_dividend_base_rub)
-            else:
-                coupon_tax_rub = 0.0
-                securities_tax_rub = 0.0
-        else:
-            coupon_tax_rub = _calc_russian_invest_tax(int(row.year), coupon_income_rub)
-            securities_tax_rub = _calc_russian_invest_tax(int(row.year), securities_tax_base_rub)
-
-        total_tax_rub = dividend_tax_rub + coupon_tax_rub + securities_tax_rub
-        withheld_total_rub = max(
-            float(row.withheld_dividend_tax_rub) + float(row.withheld_coupon_tax_rub) + float(row.withheld_securities_tax_rub),
-            0.0,
-        )
-        contribution_base_effective_rub = min(max(float(row.contribution_deduction_base_rub), 0.0), 400_000.0)
-        contribution_deduction_rub = contribution_base_effective_rub * deduction_rate
-        tax_due_after_withholding_rub = max(total_tax_rub - withheld_total_rub, 0.0)
-        net_balance_rub = total_tax_rub - withheld_total_rub - contribution_deduction_rub
-
-        rows.append(
-            {
-                "Год": int(row.year),
-                "Дивиденды, RUB": dividend_income_rub,
-                "Купоны, RUB": coupon_income_rub,
-                "Погашения/аморт., RUB": principal_cashflow_rub,
-                "Финрезультат ОРЦБ, RUB": securities_fin_result_rub,
-                "Убыток ОРЦБ к переносу, RUB": securities_loss_rub,
-                "База дивидендов, RUB": dividend_income_rub,
-                "База купонов, RUB": coupon_income_rub,
-                "База ОРЦБ, RUB": securities_tax_base_rub,
-                "Налог дивиденды, RUB": dividend_tax_rub,
-                "Налог купоны, RUB": coupon_tax_rub,
-                "Налог ОРЦБ, RUB": securities_tax_rub,
-                "Удержано всего, RUB": withheld_total_rub,
-                "К доплате после удержаний, RUB": tax_due_after_withholding_rub,
-                "Потенц. вычет по взносам, RUB": contribution_deduction_rub,
-                "Итоговое сальдо, RUB": net_balance_rub,
-            }
-        )
-
-    result = pd.DataFrame(rows)
-    if result.empty:
-        return result
-
-    totals = {"Год": "Итого"}
-    for column in result.columns:
-        if column == "Год":
-            continue
-        totals[column] = float(pd.to_numeric(result[column], errors="coerce").fillna(0.0).sum())
-
-    result = pd.concat([result, pd.DataFrame([totals])], ignore_index=True)
-    return result
 
 
 def _build_portfolio_projection(
@@ -5282,9 +4129,9 @@ def _build_portfolio_market_map(portfolio: pd.DataFrame) -> pd.DataFrame:
     data["map_size"] = pd.to_numeric(data["currentValueRub"], errors="coerce").fillna(0.0)
     data["map_color"] = data["unrealizedPercentPL"].apply(_pct_to_color)
     data["map_supergroup"] = np.where(
-        _bond_instrument_mask(data),
+        bond_instrument_mask(data),
         "Облигации",
-        np.where(_stock_instrument_mask(data), "Акции", "Прочее"),
+        np.where(stock_instrument_mask(data), "Акции", "Прочее"),
     )
     data["map_group"] = data["portfolio_bucket"].fillna(data["instrumentType"]).fillna("n/a")
     return data[["map_label", "map_meta1", "map_meta2", "map_size", "map_color", "map_group", "map_supergroup"]]
@@ -5300,7 +4147,7 @@ def _build_bond_market_map(universe: pd.DataFrame) -> pd.DataFrame:
     data["map_meta2"] = data.apply(_bond_market_meta2_from_row, axis=1)
     data["map_size"] = pd.to_numeric(data["turnover_rub"], errors="coerce").fillna(0.0)
     data["map_color"] = data["valuation_signal"].apply(_signal_to_color)
-    data["map_group"] = data.get("SMARTLAB_SECTION", pd.Series(index=data.index, dtype="object")).apply(_bond_market_group_label)
+    data["map_group"] = data.apply(_bond_market_group_label, axis=1)
     return data[["map_label", "map_meta1", "map_meta2", "map_size", "map_color", "map_group"]]
 
 
@@ -5357,11 +4204,15 @@ def _bond_market_meta2_from_row(row: pd.Series) -> str:
     return f"{signal} | gap {_fmt_num(gap)}"
 
 
-def _bond_market_group_label(value: Any) -> str:
-    label = _smartlab_section_label(value)
-    if label == "n/a":
-        return "Bond / n/a"
-    return label
+def _bond_market_group_label(row: pd.Series | Any) -> str:
+    if isinstance(row, pd.Series):
+        return format_bond_group_label(
+            row.get("SMARTLAB_SECTION"),
+            bond_type=row.get("BONDTYPE"),
+            issuer_type=row.get("issuer_type"),
+            secid=row.get("SECID"),
+        )
+    return format_bond_group_label(row)
 
 
 def _best_market_rows(df: pd.DataFrame) -> pd.DataFrame:
@@ -5580,21 +4431,11 @@ def _coalesce_scalar(*values: Any) -> Any:
 
 
 def _currency_label(value: Any) -> str:
-    if value is None or pd.isna(value):
-        return "n/a"
-    code = str(value).strip().upper()
-    if not code:
-        return "n/a"
-    return CURRENCY_LABELS.get(code, code)
+    return format_currency_label(value)
 
 
 def _smartlab_section_label(value: Any) -> str:
-    if value is None or pd.isna(value):
-        return "n/a"
-    key = str(value).strip().lower()
-    if not key:
-        return "n/a"
-    return SMARTLAB_SECTION_LABELS.get(key, key)
+    return format_smartlab_section_label(value)
 
 
 def _signal_to_color(value: Any) -> str:
